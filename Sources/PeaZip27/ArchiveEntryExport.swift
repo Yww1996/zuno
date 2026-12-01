@@ -61,11 +61,7 @@ enum ArchiveEntryExport {
         try use(sources)
     }
 
-    struct DeliveryTimeout: LocalizedError {
-        var errorDescription: String? {
-            "等待访达写入目标文件夹超时。请重试，或右键选择「解压选中项到…」。"
-        }
-    }
+    struct DeliveryTimeout: Error {}
 
     /// Bound only the wait for Finder to grant access. Once a copy has started,
     /// let it finish, so the caller cannot discard its temporary source mid-write.
@@ -114,6 +110,8 @@ enum ArchiveEntryExport {
     }()
 
     static func deliverPromise(_ source: URL, to destination: URL) throws {
+        let accessed = destination.startAccessingSecurityScopedResource()
+        defer { if accessed { destination.stopAccessingSecurityScopedResource() } }
         let coordinator = NSFileCoordinator()
         let intent = NSFileAccessIntent.writingIntent(with: destination, options: [])
         let write = PromiseWrite()
@@ -130,11 +128,22 @@ enum ArchiveEntryExport {
                 }
             }
         }
-        do { try write.awaitResult(timeout: 8) }
-        catch let timeout as DeliveryTimeout {
-            // Do not block the promise's completion on the coordination service.
+        try finishDelivery(write, source: source, destination: destination, timeout: 2) {
+            // Cancellation cannot write to the destination, and must not block the
+            // delegate. The expired state already prevents a late accessor running.
             DispatchQueue.global(qos: .utility).async { coordinator.cancel() }
-            throw timeout
+        }
+    }
+
+    static func finishDelivery(_ write: PromiseWrite, source: URL, destination: URL,
+                               timeout: TimeInterval, cancelCoordination: () -> Void) throws {
+        do { try write.awaitResult(timeout: timeout) }
+        catch is DeliveryTimeout {
+            cancelCoordination()
+            // Finder already supplied the final destination as part of the drop.
+            // If coordination never started the copy, use that same URL and let
+            // macOS enforce permissions. copyItem will not replace an existing item.
+            try FileManager.default.copyItem(at: source, to: destination)
         }
     }
 

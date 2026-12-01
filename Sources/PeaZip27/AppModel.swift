@@ -146,6 +146,7 @@ final class AppModel: ObservableObject {
     @Published var ascending = true
     @Published var showHidden = false
 
+    @Published var dragFailure: OpSheet?
     @Published var opSheet: OpSheet?
     @Published var logLines: [String] = []
     @Published var busy = false

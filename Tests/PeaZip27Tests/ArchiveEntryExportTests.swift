@@ -36,12 +36,29 @@ final class ArchiveEntryExportTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: promised), payload)
     }
 
-    func testFinderCoordinationTimeoutDoesNotAllowALateWrite() {
+    func testStalledFinderCoordinationCopiesOnceWithoutOverwriting() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let source = root.appendingPathComponent("source")
+        let destination = root.appendingPathComponent("destination")
+        let data = Data("new content".utf8)
+        try data.write(to: source)
         let write = ArchiveEntryExport.PromiseWrite()
-        XCTAssertThrowsError(try write.awaitResult(timeout: 0)) {
-            XCTAssertTrue($0 is ArchiveEntryExport.DeliveryTimeout)
+        var cancelled = false
+        try ArchiveEntryExport.finishDelivery(write, source: source, destination: destination, timeout: 0) {
+            cancelled = true
         }
-        write.attempt { XCTFail("A cancelled drop must not write to the destination") }
+        XCTAssertTrue(cancelled)
+        XCTAssertEqual(try Data(contentsOf: destination), data)
+        write.attempt { XCTFail("An expired accessor must not write again") }
+
+        let oldData = Data("keep existing file".utf8)
+        try oldData.write(to: destination)
+        XCTAssertThrowsError(try ArchiveEntryExport.finishDelivery(.init(), source: source,
+            destination: destination, timeout: 0, cancelCoordination: {}))
+        XCTAssertEqual(try Data(contentsOf: destination), oldData)
     }
 
     func testArchivedFolderIsDeliveredWithItsContents() throws {

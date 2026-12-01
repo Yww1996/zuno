@@ -62,6 +62,9 @@ struct ContentView: View {
                 OperationLogSheet(sheet: sheet)
             }
         }
+        .alert(item: $model.dragFailure) { problem in
+            Alert(title: Text(problem.title), message: Text(problem.detail), dismissButton: .default(Text("好")))
+        }
         .background(ProgressPopup(active: model.busy && model.opSheet == nil))
     }
 
@@ -421,7 +424,8 @@ private final class ArchiveDragPromise: NSObject, NSFilePromiseProviderDelegate 
             let detail = error.localizedDescription
             appLog.error("拖出失败: \(detail, privacy: .private)")
             DispatchQueue.main.async { [weak model] in
-                model?.opSheet = OpSheet(title: "无法拖出「\(name)」", detail: detail)
+                model?.dragFailure = OpSheet(title: "无法拖出「\(name)」",
+                                            detail: detail + "\n也可以右键选择「解压选中项到…」。")
             }
             completionHandler(error)
         }
