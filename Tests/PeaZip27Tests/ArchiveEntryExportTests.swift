@@ -35,4 +35,35 @@ final class ArchiveEntryExportTests: XCTestCase {
         XCTAssertEqual(try fm.contentsOfDirectory(atPath: desktop.path).count, 2)
         XCTAssertEqual(try Data(contentsOf: promised), payload)
     }
+
+    func testFinderCoordinationTimeoutDoesNotAllowALateWrite() {
+        let write = ArchiveEntryExport.PromiseWrite()
+        XCTAssertThrowsError(try write.awaitResult(timeout: 0)) {
+            XCTAssertTrue($0 is ArchiveEntryExport.DeliveryTimeout)
+        }
+        write.attempt { XCTFail("A cancelled drop must not write to the destination") }
+    }
+
+    func testArchivedFolderIsDeliveredWithItsContents() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let folder = root.appendingPathComponent("114NB下岸")
+        let nested = folder.appendingPathComponent("附图")
+        try fm.createDirectory(at: nested, withIntermediateDirectories: true)
+        let data = Data("folder fixture".utf8)
+        try data.write(to: nested.appendingPathComponent("照片.txt"))
+        let archive = root.appendingPathComponent("2026-12.zip")
+        let packed = ArchiveEngine.add(sources: [folder], to: archive, format: .zip, onLine: nil)
+        XCTAssertTrue(packed.ok, packed.output)
+        let target = root.appendingPathComponent("访达目标")
+        try fm.createDirectory(at: target, withIntermediateDirectories: false)
+        let promised = target.appendingPathComponent("114NB下岸")
+        try ArchiveEntryExport.withExtractedEntry(archive, path: "114NB下岸") { source in
+            try ArchiveEntryExport.deliverPromise(source, to: promised)
+        }
+        XCTAssertEqual(try Data(contentsOf: promised.appendingPathComponent("附图/照片.txt")), data)
+    }
+
 }

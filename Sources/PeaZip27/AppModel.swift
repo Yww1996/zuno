@@ -479,17 +479,33 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func chooseDestinationForArchiveSelection(_ urls: Set<URL>) {
+        let panel = NSOpenPanel()
+        panel.title = "选择解压位置"
+        panel.prompt = "解压到此处"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let directory = panel.url else { return }
+        exportArchiveSelection(urls, to: directory, label: directory.lastPathComponent)
+    }
+
     func extractSelectionToDesktop(_ urls: Set<URL>) {
+        guard let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first else { return }
+        exportArchiveSelection(urls, to: desktop, label: "桌面")
+    }
+
+    private func exportArchiveSelection(_ urls: Set<URL>, to directory: URL, label: String) {
         guard !busy, let archive = openArchive else { return }
         let paths = items.filter { urls.contains($0.url) }.compactMap(\.entryPath)
         guard !paths.isEmpty else { return }
 
-        run(title: "解压 \(paths.count) 项到桌面") { line, progress in
+        run(title: "解压 \(paths.count) 项到\(label)") { line, progress in
             do {
-                guard let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first else {
-                    throw CocoaError(.fileNoSuchFile)
-                }
-                try ArchiveEntryExport.export(archive, paths: paths, to: desktop, onProgress: progress) { output in
+                try ArchiveEntryExport.export(archive, paths: paths, to: directory, onProgress: { percent, detail in
+                    progress(min(99, percent), detail)
+                }) { output in
                     line("已保存：\(output.lastPathComponent)")
                 }
                 return .init(output: "", status: 0)

@@ -61,29 +61,84 @@ enum ArchiveEntryExport {
         try use(sources)
     }
 
-    static func deliverPromise(_ source: URL, to destination: URL) throws {
-        // Finder supplies the final URL, including any collision handling. Apple
-        // requires the provider to coordinate its write before calling completion.
-        var coordinationError: NSError?
-        var copyError: Error?
-        var coordinated = false
-        NSFileCoordinator().coordinate(writingItemAt: destination, options: [], error: &coordinationError) { url in
-            coordinated = true
-            do { try FileManager.default.copyItem(at: source, to: url) }
-            catch { copyError = error }
+    struct DeliveryTimeout: LocalizedError {
+        var errorDescription: String? {
+            "等待访达写入目标文件夹超时。请重试，或右键选择「解压选中项到…」。"
         }
-        if let error = coordinationError {
-            // Some launch contexts cannot reach the coordination service. When
-            // it never ran the accessor, try the same no-overwrite copy directly;
-            // a missing Desktop grant still fails and reports the actual error.
-            guard !coordinated, error.domain == NSCocoaErrorDomain,
-                  error.code == NSFileWriteUnknownError else { throw error }
-            try FileManager.default.copyItem(at: source, to: destination)
-        }
-        if let error = copyError { throw error }
     }
 
-    static func export(_ archive: URL, paths: [String], to desktop: URL,
+    /// Bound only the wait for Finder to grant access. Once a copy has started,
+    /// let it finish, so the caller cannot discard its temporary source mid-write.
+    final class PromiseWrite: @unchecked Sendable {
+        private enum State { case waiting, writing, finished(Result<Void, Error>), expired }
+        private let condition = NSCondition()
+        private var state = State.waiting
+
+        func attempt(_ work: () throws -> Void) {
+            condition.lock()
+            guard case .waiting = state else { condition.unlock(); return }
+            state = .writing
+            condition.unlock()
+            let result = Result { try work() }
+            condition.lock()
+            state = .finished(result)
+            condition.signal()
+            condition.unlock()
+        }
+
+        func awaitResult(timeout: TimeInterval) throws {
+            let deadline = Date().addingTimeInterval(timeout)
+            condition.lock()
+            defer { condition.unlock() }
+            while true {
+                switch state {
+                case .waiting:
+                    if Date() >= deadline { state = .expired; throw DeliveryTimeout() }
+                    _ = condition.wait(until: deadline)
+                case .writing:
+                    condition.wait()
+                case .finished(let result):
+                    return try result.get()
+                case .expired:
+                    throw DeliveryTimeout()
+                }
+            }
+        }
+    }
+
+    private static let deliveryQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "com.yww.pea27.finder-delivery"
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
+
+    static func deliverPromise(_ source: URL, to destination: URL) throws {
+        let coordinator = NSFileCoordinator()
+        let intent = NSFileAccessIntent.writingIntent(with: destination, options: [])
+        let write = PromiseWrite()
+        coordinator.coordinate(with: [intent], queue: deliveryQueue) { error in
+            write.attempt {
+                if let error = error as NSError? {
+                    // Coordination can be unavailable. Keep the same no-overwrite
+                    // copy used on older versions for this specific system error.
+                    guard error.domain == NSCocoaErrorDomain,
+                          error.code == NSFileWriteUnknownError else { throw error }
+                    try FileManager.default.copyItem(at: source, to: destination)
+                } else {
+                    try FileManager.default.copyItem(at: source, to: intent.url)
+                }
+            }
+        }
+        do { try write.awaitResult(timeout: 8) }
+        catch let timeout as DeliveryTimeout {
+            // Do not block the promise's completion on the coordination service.
+            DispatchQueue.global(qos: .utility).async { coordinator.cancel() }
+            throw timeout
+        }
+    }
+
+    static func export(_ archive: URL, paths: [String], to directory: URL,
                        onProgress: ((Int, String?) -> Void)? = nil,
                        didExport: (URL) -> Void) throws {
         try withExtractedEntries(archive, paths: paths, onProgress: onProgress) { sources in
@@ -95,7 +150,7 @@ enum ArchiveEntryExport {
                 var saved = false
                 for index in 1...10_000 {
                     let name = base + (index == 1 ? "" : " (\(index))") + (ext.isEmpty ? "" : ".\(ext)")
-                    let target = desktop.appendingPathComponent(name)
+                    let target = directory.appendingPathComponent(name)
                     do {
                         try fm.copyItem(at: source, to: target)
                         didExport(target)

@@ -215,6 +215,8 @@ struct ContentView: View {
                         model.open(item)
                     }
                     Button("解压选中项…") { model.extractFromOpenArchive(selectedOnly: true) }
+                    Button("解压选中项到…") { model.chooseDestinationForArchiveSelection(urls) }
+                        .disabled(model.busy)
                     Button("解压选中项到桌面") { model.extractSelectionToDesktop(urls) }
                         .disabled(model.busy)
                     Button("从压缩包删除…", role: .destructive) {
@@ -405,10 +407,16 @@ private final class ArchiveDragPromise: NSObject, NSFilePromiseProviderDelegate 
         report(0, name)
         defer { report(-1, nil) }
         do {
-            try ArchiveEntryExport.withExtractedEntry(archive, path: inner, onProgress: report) { source in
+            try ArchiveEntryExport.withExtractedEntry(archive, path: inner, onProgress: { percent, detail in
+                report(min(99, percent), detail)
+            }) { source in
+                report(99, "正在写入目标文件夹…")
                 try ArchiveEntryExport.deliverPromise(source, to: destination)
             }
             completionHandler(nil)
+            DispatchQueue.main.async { [weak model] in
+                model?.lastResult = "✅ 已复制「\(name)」"
+            }
         } catch {
             let detail = error.localizedDescription
             appLog.error("拖出失败: \(detail, privacy: .private)")
