@@ -1,4 +1,6 @@
 import Foundation
+import CryptoKit
+import Darwin
 import AppKit
 import os
 
@@ -40,7 +42,7 @@ final class EngineUpdater: ObservableObject {
     /// 7-Zip version of the engine currently in the bundle, e.g. "26.02".
     let installedEngineVersion: String? = EngineUpdater.parseEngineVersion(ArchiveEngine.version)
     /// PeaZip release the bundled engine was taken from, e.g. "11.2.0".
-    let bundledFromRelease: String? = EngineUpdater.recordedRelease()
+    var bundledFromRelease: String? { Self.recordedRelease() }
 
     private static let api = URL(string: "https://api.github.com/repos/peazip/PeaZip/releases/latest")!
 
@@ -75,20 +77,27 @@ final class EngineUpdater: ObservableObject {
             .nilIfEmpty
     }
 
-    static func writeRecordedRelease(_ tag: String) {
-        guard let res = Bundle.main.resourceURL else { return }
-        try? tag.write(to: res.appendingPathComponent("bin/.peazip-release"),
-                       atomically: true, encoding: .utf8)
+    struct Release { let tag: String; let dmg: URL; let digest: String }
+
+    static func verifyDownload(_ url: URL, digest: String) throws {
+        let input = try FileHandle(forReadingFrom: url)
+        defer { try? input.close() }
+        var hash = SHA256()
+        while let chunk = try input.read(upToCount: 1 << 20), !chunk.isEmpty {
+            hash.update(data: chunk)
+        }
+        let actual = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        guard digest.lowercased() == "sha256:" + actual else {
+            throw Err("引擎镜像 SHA-256 不匹配，已停止更新。")
+        }
     }
-
-    // MARK: - Queries
-
-    struct Release { let tag: String; let dmg: URL }
 
     @MainActor
     func refresh() {
+        guard !state.isWorking else { return }
         state = .working("正在检查 PeaZip 最新版本…")
         Task {
+            defer { AppDelegate.finishBackgroundServicesIfIdle() }
             do {
                 let r = try await Self.fetchLatest()
                 latestRelease = r.tag
@@ -109,19 +118,21 @@ final class EngineUpdater: ObservableObject {
 
     @MainActor
     func installLatest() {
+        guard !state.isWorking else { return }
         state = .working("准备下载…")
         Task {
+            defer { AppDelegate.finishBackgroundServicesIfIdle() }
             do {
                 let r = try await Self.fetchLatest()
-                let dmg = try await Self.download(r.dmg) { msg in
-                    Task { @MainActor in self.state = .working(msg) }
+                let dmg = try await Self.download(r) { msg in
+                    Task { @MainActor in if self.state.isWorking { self.state = .working(msg) } }
                 }
                 defer { try? FileManager.default.removeItem(at: dmg) }
                 // Mounting, copying and re-signing block for seconds — keep them off the
                 // main thread so the Settings window stays responsive.
                 let newVersion = try await Task.detached(priority: .userInitiated) {
                     try await Self.install(dmg: dmg, tag: r.tag) { msg in
-                        Task { @MainActor in self.state = .working(msg) }
+                        Task { @MainActor in if self.state.isWorking { self.state = .working(msg) } }
                     }
                 }.value
                 state = .done("已更新到 7-Zip \(newVersion)（PeaZip \(r.tag)）—— 重启 app 后完全生效")
@@ -160,13 +171,13 @@ final class EngineUpdater: ObservableObject {
                 log("macOS 包     : \(r.dmg.lastPathComponent)")
                 let need = forceInstall || recordedRelease() != r.tag
                 log("判断         : \(need ? (forceInstall ? "强制更新" : "需要更新") : "已是最新")")
-                if need {
-                    let dmg = try await download(r.dmg, progress: log)
+                if forceInstall {
+                    let dmg = try await download(r, progress: log)
                     defer { try? FileManager.default.removeItem(at: dmg) }
                     let v = try await install(dmg: dmg, tag: r.tag, progress: log)
                     log("结果         : ✅ 已更新到 7-Zip \(v)")
                 } else {
-                    log("结果         : ✅ 无需更新")
+                    log(need ? "结果         : 有新版本，未下载或安装" : "结果         : ✅ 无需更新")
                 }
             } catch {
                 log("结果         : ❌ \(error.localizedDescription)")
@@ -209,13 +220,20 @@ final class EngineUpdater: ObservableObject {
             throw Err("发布版里没有 \(want) 的 macOS 包")
         }
         appLog.notice("engine check: latest=\(tag, privacy: .public)")
-        return Release(tag: tag, dmg: u)
+        guard u.scheme == "https", u.host?.lowercased() == "github.com",
+              u.path.lowercased().hasPrefix("/peazip/peazip/releases/download/"),
+              let digest = a["digest"] as? String,
+              digest.range(of: "^sha256:[a-fA-F0-9]{64}$", options: .regularExpression) != nil else {
+            throw Err("无法确认上游镜像地址或 SHA-256，未安装。")
+        }
+        return Release(tag: tag, dmg: u, digest: digest)
     }
 
     // MARK: - Download
 
-    private static func download(_ url: URL,
+    private static func download(_ release: Release,
                                  progress: @escaping (String) -> Void) async throws -> URL {
+        let url = release.dmg
         let dest = FileManager.default.temporaryDirectory
             .appendingPathComponent("peazip-engine-\(UUID().uuidString).dmg")
         progress("正在下载 \(url.lastPathComponent)…")
@@ -223,6 +241,9 @@ final class EngineUpdater: ObservableObject {
         guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
             throw Err("下载失败，HTTP \((resp as? HTTPURLResponse)?.statusCode ?? -1)")
         }
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        progress("正在校验 SHA-256…")
+        try verifyDownload(tmp, digest: release.digest)
         try FileManager.default.moveItem(at: tmp, to: dest)
         let size = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int) ?? 0
         appLog.notice("engine download: \(size, privacy: .public) bytes")
@@ -236,72 +257,61 @@ final class EngineUpdater: ObservableObject {
     /// been proven to run, so a failed update leaves a working app rather than a shell.
     private static func install(dmg: URL, tag: String,
                                 progress: @escaping (String) -> Void) async throws -> String {
-        guard let res = Bundle.main.resourceURL else { throw Err("找不到 bundle 资源目录") }
-        let binDir = res.appendingPathComponent("bin")
-        let mnt = FileManager.default.temporaryDirectory
-            .appendingPathComponent("peazip-mnt-\(UUID().uuidString)")
-        let staging = FileManager.default.temporaryDirectory
-            .appendingPathComponent("peazip-bin-\(UUID().uuidString)")
+        let fm = FileManager.default
+        let app = Bundle.main.bundleURL
+        guard app.pathExtension == "app", Bundle.main.bundleIdentifier == "com.yww.pea27" else {
+            throw Err("请从正式版 Zuno.app 更新引擎。")
+        }
+        let mnt = fm.temporaryDirectory.appendingPathComponent("zuno-mount-\(UUID().uuidString)")
+        try fm.createDirectory(at: mnt, withIntermediateDirectories: false)
         defer {
             _ = try? run("/usr/bin/hdiutil", ["detach", mnt.path, "-quiet"])
-            try? FileManager.default.removeItem(at: mnt)
-            try? FileManager.default.removeItem(at: staging)
+            _ = rmdir(mnt.path)
         }
-
-        progress("正在挂载镜像…")
-        try FileManager.default.createDirectory(at: mnt, withIntermediateDirectories: true)
-        _ = try run("/usr/bin/hdiutil", ["attach", dmg.path, "-nobrowse", "-quiet",
-                                         "-mountpoint", mnt.path])
-        let srcBin = mnt.appendingPathComponent("peazip.app/Contents/MacOS/bin")
-        guard FileManager.default.fileExists(atPath: srcBin.appendingPathComponent("7z/7z").path) else {
-            throw Err("镜像里没有找到引擎（peazip.app/Contents/MacOS/bin/7z/7z）")
+        progress("正在挂载已校验的镜像…")
+        try checked("/usr/bin/hdiutil", ["attach", dmg.path, "-readonly", "-nobrowse", "-quiet",
+                                        "-mountpoint", mnt.path])
+        let src = mnt.appendingPathComponent("peazip.app/Contents/MacOS/bin")
+        guard fm.isExecutableFile(atPath: src.appendingPathComponent("7z/7z").path) else {
+            throw Err("镜像中没有可用的 7z 引擎。")
         }
-
-        progress("正在校验新引擎…")
-        let src7z = srcBin.appendingPathComponent("7z/7z")
-        let srcOut = try run(src7z.path, ["i"])
-        guard srcOut.status == 0 else { throw Err("新引擎无法运行") }
-        let newVersion = parseEngineVersion(
-            srcOut.output.split(separator: "\n").first.map(String.init)) ?? "?"
-        appLog.notice("engine candidate: \(newVersion, privacy: .public)")
-
-        // stage next to the bundle so all verification happens before anything is replaced
-        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
-        _ = try run("/usr/bin/ditto", [srcBin.path, staging.path])
-        let staged7z = staging.appendingPathComponent("7z/7z")
-        guard try run(staged7z.path, ["i"]).status == 0 else { throw Err("暂存后的引擎无法运行") }
-
-        progress("正在替换内置引擎…")
-        let old = res.appendingPathComponent("bin.old-\(UUID().uuidString)")
-        var movedOld = false
-        do {
-            if FileManager.default.fileExists(atPath: binDir.path) {
-                try FileManager.default.moveItem(at: binDir, to: old)
-                movedOld = true
-            }
-            try FileManager.default.moveItem(at: staging, to: binDir)
-        } catch {
-            if movedOld { try? FileManager.default.moveItem(at: old, to: binDir) }
-            throw Err("替换失败：\(error.localizedDescription)")
+        // Stage on the same volume. The running app remains untouched on copy,
+        // validation or signing errors. Serialize only the final swap with archive work.
+        let scratch = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                 appropriateFor: app, create: true)
+        defer { try? fm.removeItem(at: scratch) }
+        let staged = scratch.appendingPathComponent(app.lastPathComponent)
+        let bin = staged.appendingPathComponent("Contents/Resources/bin")
+        progress("正在准备并验证新版引擎…")
+        try checked("/usr/bin/ditto", [app.path, staged.path])
+        try fm.removeItem(at: bin)
+        try checked("/usr/bin/ditto", [src.path, bin.path])
+        try tag.write(to: bin.appendingPathComponent(".peazip-release"), atomically: true, encoding: .utf8)
+        let test = try run(bin.appendingPathComponent("7z/7z").path, ["i"])
+        guard test.status == 0, let version = parseEngineVersion(test.output) else {
+            throw Err("暂存引擎无法运行，原应用保持不变。")
         }
-
-        let inPlace = binDir.appendingPathComponent("7z/7z")
-        guard try run(inPlace.path, ["i"]).status == 0 else {
-            // put the working engine back before surfacing the error
-            try? FileManager.default.removeItem(at: binDir)
-            if movedOld { try? FileManager.default.moveItem(at: old, to: binDir) }
-            throw Err("替换后引擎无法运行，已回滚")
+        progress("正在验证应用签名…")
+        try checked("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", staged.path])
+        try checked("/usr/bin/codesign", ["--verify", "--deep", "--strict", staged.path])
+        progress("等待文件操作结束后切换引擎…")
+        try ArchiveJob.queue.sync {
+            try swapVerifiedCopy(staged, with: app)
         }
-        writeRecordedRelease(tag)
-        try? FileManager.default.removeItem(at: old)
+        return version
+    }
 
-        // Swapping files invalidates the code signature; re-sign so the bundle stays valid.
-        progress("正在重新签名…")
-        if let app = Bundle.main.bundleURL as URL? {
-            _ = try? run("/usr/bin/codesign", ["--force", "--deep", "--sign", "-", app.path])
+    static func swapVerifiedCopy(_ staged: URL, with app: URL) throws {
+        guard renamex_np(staged.path, app.path, UInt32(RENAME_SWAP)) == 0 else {
+            throw Err("无法切换引擎，原应用保持不变。\(String(cString: strerror(errno)))")
         }
-        progress("完成")
-        return newVersion
+    }
+
+    private static func checked(_ tool: String, _ args: [String]) throws {
+        let result = try run(tool, args)
+        guard result.status == 0 else {
+            throw Err("\(URL(fileURLWithPath: tool).lastPathComponent) 失败：\(result.output.suffix(350))")
+        }
     }
 
     // MARK: - Helpers

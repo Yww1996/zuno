@@ -27,18 +27,16 @@ PRODUCT="PeaZip27"
 EXE="Zuno"
 
 echo "=== 0) 构建（必须是新二进制，否则后面所有验证都是假的）==="
-if [ "${HEADLESS_PACKAGE:-0}" = 1 ]; then
-  swift build --disable-sandbox --build-system native -c release 2>&1 | tail -8
-else
-  swift build -c release 2>&1 | tail -8
-fi
+swift build -c release 2>&1 | tail -8
+BIN="$(swift build -c release --show-bin-path)/$PRODUCT"
+test -x "$BIN"
 
 echo
 echo "=== 1) 组装 bundle ==="
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp .build/release/$PRODUCT "$APP/Contents/MacOS/$EXE"
-A=$(md5 -q .build/release/$PRODUCT); B=$(md5 -q "$APP/Contents/MacOS/$EXE")
+cp "$BIN" "$APP/Contents/MacOS/$EXE"
+A=$(md5 -q "$BIN"); B=$(md5 -q "$APP/Contents/MacOS/$EXE")
 if [ "$A" = "$B" ]; then echo "  二进制一致 ✅ ($A)"; else echo "  ❌ 二进制不一致（bundle 里是旧的）"; exit 1; fi
 
 if [ -f assets/AppIcon.icns ]; then
@@ -104,8 +102,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleDisplayName</key><string>Zuno</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.50</string>
-    <key>CFBundleVersion</key><string>50</string>
+    <key>CFBundleShortVersionString</key><string>0.52</string>
+    <key>CFBundleVersion</key><string>52</string>
     <key>LSMinimumSystemVersion</key><string>15.0</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
     <!-- Without CFBundleDevelopmentRegion, AppKit falls back to region "en" and renders

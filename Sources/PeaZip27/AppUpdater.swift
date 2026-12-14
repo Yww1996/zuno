@@ -65,16 +65,25 @@ final class AppUpdater: NSObject, ObservableObject, SPUUpdaterDelegate {
         // Bind when the main view appears as well, without starting a second updater.
         if !observingTasks, let model {
             observingTasks = true
-            relaunchGate.setBusy(model.busy || EngineUpdater.shared.state.isWorking
+            relaunchGate.setBusy(model.busy || model.dragCount > 0 || ArchiveJob.deliveries.operationCount > 0 || EngineUpdater.shared.state.isWorking
                                 || FinderExtractionService.shared.pendingCount > 0)
-            Publishers.CombineLatest3(model.$busy, EngineUpdater.shared.$state,
-                                      FinderExtractionService.shared.$pendingCount)
+            // Also cover queued promises before the file provider's delegate begins.
+            let deliveries = ArchiveJob.deliveries.publisher(for: \.operationCount)
                 .receive(on: DispatchQueue.main)
-                .sink { [weak self] busy, engineState, serviceCount in
+                .map { _ in ArchiveJob.deliveries.operationCount }
+                .prepend(ArchiveJob.deliveries.operationCount)
+                .combineLatest(model.$dragCount)
+                .map { max($0, $1) }
+            Publishers.CombineLatest4(model.$busy, deliveries, EngineUpdater.shared.$state,
+                                      FinderExtractionService.shared.$pendingCount)
+                .sink { [weak self] busy, dragCount, engineState, serviceCount in
                     guard let self else { return }
-                    let working = busy || engineState.isWorking || serviceCount > 0
+                    let working = busy || dragCount > 0 || engineState.isWorking || serviceCount > 0
                     if !working { self.waitingForTasks = false }
                     self.relaunchGate.setBusy(working)
+                    if !working && AppDelegate.terminateAfterServices {
+                        DispatchQueue.main.async { AppDelegate.finishBackgroundServicesIfIdle() }
+                    }
                 }
                 .store(in: &observations)
         }
@@ -118,6 +127,7 @@ final class AppUpdater: NSObject, ObservableObject, SPUUpdaterDelegate {
 
     func updater(_ updater: SPUUpdater, shouldPostponeRelaunchForUpdate item: SUAppcastItem,
                  untilInvokingBlock installHandler: @escaping () -> Void) -> Bool {
+        if AppDelegate.hasPendingWork { relaunchGate.setBusy(true) }
         waitingForTasks = relaunchGate.postponeIfBusy(installHandler)
         return waitingForTasks
     }

@@ -9,7 +9,7 @@ final class FinderExtractionService: ObservableObject {
     enum Destination: Equatable { case besideArchive, desktop }
     static let shared = FinderExtractionService()
     @Published private(set) var pendingCount = 0
-    private let queue = DispatchQueue(label: "com.yww.pea27.finder-extraction", qos: .userInitiated)
+    private let queue = ArchiveJob.queue
 
     func extract(_ urls: [URL], destination: Destination) {
         pendingCount += 1

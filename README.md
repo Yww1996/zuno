@@ -10,7 +10,7 @@ macOS 原生归档工具 · 原 peazip-macos 项目的延续
 
 ![macOS 15+](https://img.shields.io/badge/macOS-15%2B-1B2534?style=flat-square)
 ![Swift 6](https://img.shields.io/badge/Swift-6.4-2C7BEA?style=flat-square)
-![version 0.50](https://img.shields.io/badge/version-0.50-0B4FC0?style=flat-square)
+![version 0.52](https://img.shields.io/badge/version-0.52-0B4FC0?style=flat-square)
 ![license MIT](https://img.shields.io/badge/license-MIT-4C8C4A?style=flat-square)
 
 </div>
@@ -49,10 +49,12 @@ macOS 原生归档工具 · 原 peazip-macos 项目的延续
 | **访达右键服务** | 压缩为 ZIP、压缩为 7z、解压到新文件夹、解压到桌面、测试压缩包完整性，共 5 项。两个解压入口均后台执行，不弹主界面和进度窗，失败时才提示；同名文件夹自动另建，避免覆盖 |
 | **受保护位置自动处理** | 微信 / QQ 等应用文件夹系统禁止写入 —— 自动改到 `~/Downloads` 并说明原因，而不是抛一个 `status=2` |
 | **排除规则** | macOS 垃圾文件、隐藏文件（默认开）、Windows 冗余文件、自定义通配符 |
-| **引擎自更新** | 从 PeaZip 官方发布版拉取并替换内置引擎，先验后用、失败回滚 |
+| **任务管理** | 主窗口任务依次执行，显示等待数量。新建压缩包、主窗口常规解压、转换和完整性测试可在保存前取消。直接编辑原包、拖出、覆写删除和后台解压不支持中断 |
+| **同名保护** | 新建压缩包、转换和主窗口解压自动编号。解压到当前目录时，同名顶层文件夹也会单独编号 |
+| **引擎自更新** | 对照 PeaZip 官方发布项的 SHA-256 校验镜像，在副本中测试引擎并验证签名，成功后再切换 |
 | **应用自动更新** | 从本仓库 GitHub Releases 获取新版，通过 Sparkle 校验签名、下载并安装；设置 → 通用可关闭自动检查，Zuno 菜单可手动检查 |
 | **完整中文界面** | 包括标准菜单栏在内，`CFBundleDevelopmentRegion` + `.lproj` 落地 |
-| 其他 | 安全删除（多遍覆写）、格式转换、完整性测试、搜索、排序、隐藏文件开关 |
+| 其他 | 安全删除（确认后覆写单链接普通文件）、格式转换（7z 转 ZIP，其他格式转 7z）、完整性测试、搜索、排序、隐藏文件开关 |
 
 ## 安装
 
@@ -155,7 +157,7 @@ $APP --engine-check          # 检查引擎更新（不下载）
 
 <div align="center">
 
-**当前版本 `0.40`**
+**当前版本 `0.52`**
 
 </div>
 

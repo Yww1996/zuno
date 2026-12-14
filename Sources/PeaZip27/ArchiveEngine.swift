@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Wraps the archiver back-end. PeaZip already ships a full 7-Zip build inside its
 /// bundle, so this front-end drives that rather than reimplementing archive formats
@@ -60,7 +61,7 @@ enum ArchiveEngine {
         return s.trimmingCharacters(in: .whitespaces)
     }()
 
-    struct Result { var output: String; var status: Int32; var ok: Bool { status == 0 } }
+    struct Result { var output: String; var status: Int32; var savedURL: URL? = nil; var ok: Bool { status == 0 } }
 
     /// Runs a tool, streaming stdout+stderr line by line so the UI can show progress.
     ///
@@ -86,14 +87,7 @@ enum ArchiveEngine {
         var collected = ""
         var carry = Data()
         var lineCarry = ""   // unfinished text line across reads
-        var sawEOF = false   // reader reached end of stream
-        let lock = NSLock()
-        pipe.fileHandleForReading.readabilityHandler = { fh in
-            let d = fh.availableData
-            if d.isEmpty {                      // EOF: nothing more will arrive
-                lock.lock(); sawEOF = true; lock.unlock()
-                return
-            }
+        func consume(_ d: Data) {
             // A multi-byte character can be split across two reads. Decoding each chunk
             // independently returns nil for the whole chunk and silently drops it — which is
             // exactly what happens with Chinese filenames, the normal case here. Keep the
@@ -112,7 +106,7 @@ enum ArchiveEngine {
                 carry = Data()
             }
             guard let s = text else { return }   // still incomplete: wait for the rest
-            lock.lock(); collected += s; lock.unlock()
+            collected += s
             if let (pct, detail) = progressInChunk(s) { onProgress?(pct, detail) }
             // A read boundary is NOT a line boundary: "- photos/ima" then "ge.png\n" arrive
             // as two chunks. Emitting both fragments separately loses the "- " prefix that
@@ -143,31 +137,32 @@ enum ArchiveEngine {
                 print("  argv[\(i)] hex=\(hex)")
             }
         }
-        do { try p.run() } catch {
-            pipe.fileHandleForReading.readabilityHandler = nil
+        // Drain on this worker before waiting. No asynchronous reader can race a
+        // completion, truncate the tail or publish progress into the next job.
+        let job = ArchiveJob.current
+        p.standardInput = FileHandle.nullDevice
+        do {
+            if let job { try job.launch(p) } else { try p.run() }
+        } catch is CancellationError {
+            return Result(output: "已取消", status: -1)
+        } catch {
             return Result(output: "无法启动 \(tool.path)：\(error.localizedDescription)", status: -1)
         }
-        p.waitUntilExit()
-        // Wait for the READER to report EOF. Setting readabilityHandler = nil does NOT join a
-        // callback that is already running, and the old code then called readToEnd() on the
-        // same handle concurrently — the tail of the output could be dropped, or appended
-        // after the snapshot below. EOF is the only sound signal that the reader is done.
-        // The deadline is a safety net: normally EOF arrives immediately.
-        let deadline = Date().addingTimeInterval(0.5)
-        while Date() < deadline {
-            lock.lock(); let eof = sawEOF; lock.unlock()
-            if eof { break }
-            Thread.sleep(forTimeInterval: 0.01)
+        while true {
+            let data = pipe.fileHandleForReading.availableData
+            if data.isEmpty { break }
+            consume(data)
         }
-        pipe.fileHandleForReading.readabilityHandler = nil
-        lock.lock()
+        p.waitUntilExit()
+        job?.didExit()
+        if job?.cancelled == true { return Result(output: "已取消", status: -1) }
+        if !lineCarry.isEmpty { onLine?(lineCarry) }
         if !carry.isEmpty {
             // a few trailing bytes that never completed a character
             collected += String(decoding: carry, as: UTF8.self)
             carry = Data()
         }
         let out = collected
-        lock.unlock()
         return Result(output: out, status: p.terminationStatus)
     }
 
@@ -299,12 +294,14 @@ enum ArchiveEngine {
     /// Exclusions matter in practice: packing a macOS folder otherwise drags in
     /// `.DS_Store`, `__MACOSX` and `._*` resource forks, which are pure noise to anyone
     /// opening the archive on another platform.
-    static func add(sources: [URL], to archive: URL, format: Format,
+    static func pack(sources: [URL], to archive: URL, format: Format,
                     level: Int? = nil, exclusions: [String] = [],
                     onLine: ((String) -> Void)?,
                     onProgress: ((Int, String?) -> Void)? = nil) -> Result {
         guard let z = sevenZip else { return Result(output: "找不到 7z 引擎", status: -1) }
         var args = ["a", "-t\(format.rawValue)", "-bsp1"]
+        // -spd also disables wildcard matching in exclusion patterns.
+        if exclusions.isEmpty { args.append("-spd") }
         if let level { args.append("-mx\(max(0, min(9, level)))") }
         for p in exclusions where !p.isEmpty { args.append("-xr!\(p)") }
         args.append(archive.path)
@@ -615,35 +612,44 @@ enum ArchiveEngine {
     static func secureDelete(_ url: URL, passes: Int = 3,
                              onLine: ((String) -> Void)?,
                     onProgress: ((Int, String?) -> Void)? = nil) -> Result {
-        let fm = FileManager.default
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
-            return Result(output: "跳过（不是普通文件）：\(url.lastPathComponent)", status: 1)
+        func failed(_ reason: String) -> Result {
+            Result(output: "\(url.lastPathComponent)：\(reason)", status: 1)
         }
-        guard let size = try? fm.attributesOfItem(atPath: url.path)[.size] as? Int, size > 0,
-              let fh = try? FileHandle(forWritingTo: url) else {
-            return Result(output: "无法写入：\(url.lastPathComponent)", status: 1)
+        var original = stat()
+        guard passes > 0, lstat(url.path, &original) == 0,
+              original.st_mode & S_IFMT == S_IFREG, original.st_nlink == 1 else {
+            return failed("仅支持没有其他硬链接的普通文件，已跳过。")
         }
-        var chunk = [UInt8](repeating: 0, count: 1 << 20)
-        for pass in 1...passes {
-            fh.seek(toFileOffset: 0)
-            var written = 0
-            while written < size {
-                for i in 0..<chunk.count { chunk[i] = UInt8.random(in: 0...255) }
-                let n = min(chunk.count, size - written)
-                fh.write(Data(chunk[0..<n]))
-                written += n
-            }
-            fh.synchronizeFile()
-            onLine?("覆写第 \(pass)/\(passes) 遍完成 · \(url.lastPathComponent)")
+        let fd = open(url.path, O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return failed(String(cString: strerror(errno))) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        func unchanged() -> Bool {
+            var current = stat(), path = stat()
+            return fstat(fd, &current) == 0 && lstat(url.path, &path) == 0
+                && current.st_dev == original.st_dev && current.st_ino == original.st_ino
+                && path.st_dev == current.st_dev && path.st_ino == current.st_ino
+                && current.st_nlink == 1 && current.st_size == original.st_size
         }
-        try? fh.close()
         do {
-            try fm.removeItem(at: url)
-            return Result(output: "已安全删除：\(url.lastPathComponent)", status: 0)
-        } catch {
-            return Result(output: "删除失败：\(error.localizedDescription)", status: 1)
-        }
+            var buffer = Data(count: 1 << 20)
+            for pass in 1...passes {
+                guard unchanged() else { return failed("文件已变化，停止覆写。") }
+                try handle.seek(toOffset: 0)
+                var left = original.st_size
+                while left > 0 {
+                    let n = min(buffer.count, Int(left))
+                    buffer.withUnsafeMutableBytes { bytes in arc4random_buf(bytes.baseAddress!, n) }
+                    try handle.write(contentsOf: buffer.prefix(n))
+                    left -= Int64(n)
+                }
+                try handle.synchronize()
+                onLine?("覆写第 \(pass)/\(passes) 遍完成 · \(url.lastPathComponent)")
+            }
+            guard unchanged() else { return failed("文件已变化，停止删除。") }
+            guard unlink(url.path) == 0 else { return failed(String(cString: strerror(errno))) }
+            return Result(output: "已覆写并删除：\(url.lastPathComponent)", status: 0)
+        } catch { return failed(error.localizedDescription) }
     }
 }
 

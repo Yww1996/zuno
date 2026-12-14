@@ -149,7 +149,39 @@ final class AppModel: ObservableObject {
     @Published var dragFailure: OpSheet?
     @Published var opSheet: OpSheet?
     @Published var logLines: [String] = []
-    @Published var busy = false
+    @Published private(set) var busy = false
+    @Published private(set) var queuedCount = 0
+    @Published private(set) var cancellable = false
+    @Published private(set) var dragCount = 0
+    private var pending: [() -> Void] = []
+    private var activeJob: ArchiveJob?
+    private var deliveries = Set<UUID>()
+    private var failures: [String] = []
+
+    func cancelCurrent() {
+        guard cancellable, let activeJob else { return }
+        cancellable = false
+        currentOp = activeJob.cancel() ? "正在取消…" : "正在保存…"
+    }
+
+    func beginDelivery(_ id: UUID) {
+        deliveries.insert(id)
+        dragCount = deliveries.count
+    }
+
+    func deliveryProgress(_ id: UUID, _ percent: Int, _ detail: String?) {
+        guard !busy, deliveries.contains(id) else { return }
+        setProgress(percent, detail)
+    }
+
+    func endDelivery(_ id: UUID) {
+        guard deliveries.contains(id) else { return }
+        deliveries.remove(id)
+        if !busy && deliveries.isEmpty { progress = nil; progressDetail = nil }
+        dragCount = deliveries.count
+        AppDelegate.finishBackgroundServicesIfIdle()
+    }
+
     /// What is running right now, and how the last one ended. Both go in the status bar:
     /// the modal log panel is reserved for failures.
     @Published var currentOp: String?
@@ -384,9 +416,7 @@ final class AppModel: ObservableObject {
 
     private func cleanPreviewDir() {
         if let d = previewDir { try? FileManager.default.removeItem(at: d) }
-        if let d = dragDir { try? FileManager.default.removeItem(at: d) }
         previewDir = nil
-        dragDir = nil
     }
 
     /// Copy (not move) the file dropped from Finder into the open archive's folder first,
@@ -403,22 +433,10 @@ final class AppModel: ObservableObject {
     /// authentication are the user's.
     /// Marshal 7-Zip's percentage onto the main thread. Publishing on every callback floods
     /// the view; an integer change is enough for a progress bar.
-    func reportProgress(_ percent: Int, _ detail: String?) {
-        if percent < 0 {                       // negative is the "clear the bar" sentinel
-            DispatchQueue.main.async { [weak self] in
-                self?.progress = nil
-                self?.progressDetail = nil
-            }
-            return
-        }
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            let value = Double(percent) / 100.0
-            if self.progress == nil || Int((self.progress ?? 0) * 100) != percent {
-                self.progress = value
-            }
-            if detail != self.progressDetail { self.progressDetail = detail }
-        }
+    private func setProgress(_ percent: Int, _ detail: String?) {
+        let value = Double(max(0, min(99, percent))) / 100
+        if progress != value { progress = value }
+        if detail != progressDetail { progressDetail = detail }
     }
 
     /// Re-open the log panel on demand, for when the summary in the status bar is not
@@ -470,13 +488,11 @@ final class AppModel: ObservableObject {
             return
         }
         let (root, note) = Self.writableRoot(for: archive)
-        let dest = root
-            .appendingPathComponent(archive.deletingPathExtension().lastPathComponent +
-                                    (selectedOnly ? "-选中项" : ""))
+        let folder = FinderExtractionService.folderName(for: archive) + (selectedOnly ? "-选中项" : "")
         run(title: "解压 \(selectedOnly ? "\(paths.count) 项" : archive.lastPathComponent)",
             note: note,
-            reveal: Prefs.openAfterExtract ? dest : nil) { line, progress in
-            ArchiveEngine.extractEntries(archive, paths: paths, to: dest, onLine: line, onProgress: progress)
+            reveal: Prefs.openAfterExtract, cancelSafe: true) { line, progress in
+            ArchiveEngine.extractForUser(archive, paths: paths, root: root, folder: folder, onLine: line, onProgress: progress)
         }
     }
 
@@ -586,45 +602,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Extract a single entry to the scratch folder so it can be dragged out to Finder.
-    /// Completion runs on the main thread with the extracted URL, or nil on failure.
-    /// Dragging uses a file representation whose load handler can be asynchronous, so the
-    /// extraction does not have to finish before the drag begins.
-    func extractForDrag(_ item: FileItem, completion: @escaping (URL?) -> Void) {
-        guard let archive = openArchive, let inner = item.entryPath else {
-            completion(nil)
-            return
-        }
-        let tmp = dragDir ?? FileManager.default.temporaryDirectory
-            .appendingPathComponent("peazip27-drag-\(UUID().uuidString)")
-        dragDir = tmp
-        // A folder entry can be hundreds of MB: extracting it was silent, so the drag simply
-        // looked frozen. Surface the same progress bar the rest of the app uses.
-        DispatchQueue.global(qos: .userInitiated).async {
-            let r = ArchiveEngine.extractEntries(archive, paths: [inner], to: tmp, onLine: nil,
-                                                 onProgress: { [weak self] pct, name in
-                                                     self?.reportProgress(pct, name)
-                                                 })
-            let url = tmp.appendingPathComponent(inner)
-            let ok = r.ok && FileManager.default.fileExists(atPath: url.path)
-            if !ok {
-                // A rejected drop is otherwise invisible: say exactly why in the log.
-                appLog.error("拖出失败 \(inner, privacy: .public): status=\(r.status, privacy: .public) \(r.output.suffix(160), privacy: .public)")
-            }
-            DispatchQueue.main.async {
-                self.reportProgress(-1, nil)          // clears the bar
-                completion(ok ? url : nil)
-            }
-        }
-    }
-
-    @Published var dragDir: URL?
-
     // MARK: - Finder services
-    //
-    // These take explicit URLs: a service can fire on any Finder selection, which is
-    // usually NOT what the window happens to be showing, so they must never rely on
-    // `selection`/`selectedItems`.
 
     private static func existing(_ urls: [URL]) -> [URL] {
         urls.filter { FileManager.default.fileExists(atPath: $0.path) }
@@ -641,7 +619,7 @@ final class AppModel: ObservableObject {
             : dir.lastPathComponent
         let name = (base.isEmpty ? "archive" : base) + "." + format.ext
         let target = dir.appendingPathComponent(name)
-        run(title: "压缩 \(items.count) 个项目 → \(name)", note: note) { line, progress in
+        run(title: "压缩 \(items.count) 个项目 → \(name)", note: note, cancelSafe: true) { line, progress in
             ArchiveEngine.add(sources: items, to: target, format: format,
                               level: Prefs.compressionLevel,
                               exclusions: Prefs.exclusionPatterns,
@@ -658,7 +636,7 @@ final class AppModel: ObservableObject {
             return
         }
         openFromFinder(archives)
-        run(title: "测试完整性（\(archives.count) 个）") { line, progress in
+        run(title: "测试完整性（\(archives.count) 个）", cancelSafe: true) { line, progress in
             var last = ArchiveEngine.Result(output: "", status: 0)
             for a in archives {
                 line("▸ \(a.lastPathComponent)")
@@ -878,7 +856,7 @@ final class AppModel: ObservableObject {
 
     var statusText: String {
         // Operations report here instead of in a modal panel.
-        if let op = currentOp { return "⏳ 正在处理：\(op)" }
+        if let op = currentOp { return "⏳ \(op)" + (queuedCount > 0 ? " · 等待 \(queuedCount) 项" : "") }
         if let r = lastResult { return r }
         return itemSummary
     }
@@ -912,53 +890,84 @@ final class AppModel: ObservableObject {
     /// `quiet` operations (double-click previews) do not raise the log sheet — a sheet
     /// popping up every time you peek at a file is worse than no feedback. A failure
     /// still surfaces itself, so nothing is swallowed.
-    private func run(title: String,
+    func run(title: String,
                      note: String? = nil,
-                     reveal: URL? = nil,
-                     quiet: Bool = false,
+                     reveal: Bool = false,
+                     quiet: Bool = false, cancelSafe: Bool = false,
                      _ work: @escaping (@escaping (String) -> Void,
                                         @escaping (Int, String?) -> Void) -> ArchiveEngine.Result) {
-        logLines = note.map { ["▸ \(title)", "⚠️ \($0)"] } ?? ["▸ \(title)"]
-        // Success does NOT raise a panel. A modal carrying 7-Zip's copyright banner after
-        // every compress/extract is pure noise — it is what made the app feel like a script
-        // wrapper. Progress goes to the status bar; failures raise the panel below; the log
-        // stays reachable from 归档 ▸ 显示上次操作日志.
-        busy = true
+        if activeJob != nil {
+            pending.append { [weak self] in
+                self?.run(title: title, note: note, reveal: reveal, quiet: quiet,
+                          cancelSafe: cancelSafe, work)
+            }
+            queuedCount = pending.count
+            return
+        }
+        let job = ArchiveJob()
+        activeJob = job
+        if !busy { busy = true }
+        cancellable = cancelSafe
+        logLines = ["▸ \(title)"]
+        if let note { logLines.append("⚠️ \(note)") }
         currentOp = quiet ? nil : title
         lastResult = nil
         progress = nil
         progressDetail = nil
         let append: (String) -> Void = { [weak self] line in
-            DispatchQueue.main.async { self?.logLines.append(line) }
+            DispatchQueue.main.async {
+                guard let self, self.activeJob === job else { return }
+                if self.logLines.count >= 2000 { self.logLines.removeFirst(500) }
+                self.logLines.append(line)
+            }
         }
         let report: (Int, String?) -> Void = { [weak self] pct, detail in
-            self?.reportProgress(pct, detail)
-        }
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let r = work(append, report)
             DispatchQueue.main.async {
-                guard let self else { return }
-                appLog.notice("op \(title, privacy: .public) → \(r.ok ? "ok" : "FAILED", privacy: .public) status=\(r.status, privacy: .public)")
-                self.logLines.append(r.ok ? "✅ 完成" : "❌ 失败（退出码 \(r.status)）")
-                if !r.ok { self.logLines.append(contentsOf: r.output.split(separator: "\n").suffix(12).map(String.init)) }
-                if r.ok, let reveal { NSWorkspace.shared.activateFileViewerSelecting([reveal]) }
-                self.busy = false
+                guard let self, self.activeJob === job, !job.cancelled else { return }
+                self.setProgress(pct, detail)
+            }
+        }
+        ArchiveJob.queue.async {
+            let r = ArchiveJob.$current.withValue(cancelSafe ? job : nil) { work(append, report) }
+            let completed = job.beginCommit()
+            DispatchQueue.main.async {
+                guard self.activeJob === job else { return }
+                self.activeJob = nil
+                self.cancellable = false
                 self.currentOp = nil
                 self.progress = nil
                 self.progressDetail = nil
-                if r.ok {
-                    if !quiet { self.lastResult = "✅ \(title)" }
-                    appLog.notice("面板: 成功不弹（\(title, privacy: .public)）")
+                if !completed {
+                    self.logLines.append("已取消")
+                    self.lastResult = "已取消 \(title)"
+                } else if r.ok {
+                    self.logLines.append("✅ 完成")
+                    if let saved = r.savedURL {
+                        self.logLines.append("已保存到 \(saved.path)")
+                        if reveal { NSWorkspace.shared.activateFileViewerSelecting([saved]) }
+                    }
+                    if !quiet {
+                        self.lastResult = r.savedURL.map { "✅ \(title) · 已保存到 \($0.lastPathComponent)" } ?? "✅ \(title)"
+                    }
                 } else {
-                    // Failures always surface, with the engine's own last lines attached.
-                    self.lastResult = "❌ \(title)"
-                    self.opSheet = OpSheet(title: "\(title) — 失败")
-                    appLog.notice("面板: 弹出失败日志（\(title, privacy: .public)）")
+                    self.failures.append("❌ \(title)（退出码 \(r.status)）\n" +
+                        r.output.split(separator: "\n").suffix(12).joined(separator: "\n"))
                 }
-                // While browsing, the list belongs to the archive: rescanning the
-                // filesystem would show the containing folder instead of the new state
-                // (this is what makes add/delete appear to do nothing).
+                if !self.pending.isEmpty {
+                    let next = self.pending.removeFirst()
+                    self.queuedCount = self.pending.count
+                    next()
+                    return
+                }
+                if !self.failures.isEmpty {
+                    self.logLines += self.failures
+                    self.lastResult = "❌ \(self.failures.count) 项操作失败"
+                    self.opSheet = OpSheet(title: "操作失败（\(self.failures.count) 项）")
+                    self.failures.removeAll()
+                }
                 if self.isBrowsingArchive { self.loadArchiveEntries() } else { self.reload() }
+                self.busy = false
+                AppDelegate.finishBackgroundServicesIfIdle()
             }
         }
     }
@@ -969,32 +978,25 @@ final class AppModel: ObservableObject {
             ? sources[0].deletingPathExtension().lastPathComponent
             : currentURL.lastPathComponent
         addArchiveName = base.isEmpty ? "archive" : base
+        guard !busy else { return }
         logLines = []                     // makes the sheet show the form, not the log
         opSheet = OpSheet(title: "添加到压缩包", detail: "\(sources.count) 个项目")
     }
 
     /// PeaZip's "Convert": unpack to a scratch dir, repack in the target format,
     /// then drop the scratch. 7z itself has no in-place convert.
-    @Published var convertFormat: ArchiveEngine.Format = .sevenZ
 
     func beginConvert() {
         guard let arc = selectedArchives.first else {
             opSheet = OpSheet(title: "转换", detail: "请先选中一个压缩包")
             return
         }
-        let fmt = convertFormat
-        let target = currentURL
-            .appendingPathComponent(arc.url.deletingPathExtension().lastPathComponent + "." + fmt.ext)
-        run(title: "转换 \(arc.name) → \(target.lastPathComponent)") { line, progress in
-            let tmp = URL(fileURLWithPath: NSTemporaryDirectory())
-                .appendingPathComponent("peazip27-convert-\(UUID().uuidString)")
-            defer { try? FileManager.default.removeItem(at: tmp) }
-            let extracted = ArchiveEngine.extract(arc.url, to: tmp, onLine: line, onProgress: progress)
-            guard extracted.ok else { return extracted }
-            return ArchiveEngine.add(sources: [tmp], to: target, format: fmt,
-                                     level: Prefs.compressionLevel,
-                                     exclusions: Prefs.exclusionPatterns,
-                                     onLine: line, onProgress: progress)
+        let fmt: ArchiveEngine.Format = arc.url.pathExtension.lowercased() == "7z" ? .zip : .sevenZ
+        let (root, note) = Self.writableRoot(for: arc.url)
+        let target = root.appendingPathComponent(arc.url.deletingPathExtension().lastPathComponent + "." + fmt.ext)
+        run(title: "转换 \(arc.name) → \(fmt.title)", note: note, cancelSafe: true) { line, progress in
+            ArchiveEngine.convert(arc.url, to: target, format: fmt, level: Prefs.compressionLevel,
+                                  onLine: line, onProgress: progress)
         }
     }
 
@@ -1003,9 +1005,13 @@ final class AppModel: ObservableObject {
         var fileName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         if fileName.isEmpty { fileName = "archive" }
         if !fileName.lowercased().hasSuffix("." + format.ext) { fileName += "." + format.ext }
+        guard !fileName.contains("/"), !fileName.contains("\0") else {
+            opSheet = OpSheet(title: "文件名无效", detail: "请直接填写文件名，并通过位置选择保存目录。")
+            return
+        }
         let dir = destination ?? currentURL
         let archive = dir.appendingPathComponent(fileName)
-        run(title: "添加 \(sources.count) 个项目 → \(archive.lastPathComponent)") { line, progress in
+        run(title: "添加 \(sources.count) 个项目 → \(archive.lastPathComponent)", cancelSafe: true) { line, progress in
             ArchiveEngine.add(sources: sources, to: archive, format: format,
                               level: Prefs.compressionLevel,
                               exclusions: Prefs.exclusionPatterns,
@@ -1019,13 +1025,10 @@ final class AppModel: ObservableObject {
             return
         }
         let (safeRoot, note) = Self.writableRoot(for: arc.url)
-        let safeDest = toNewFolder
-            ? safeRoot.appendingPathComponent(arc.url.deletingPathExtension().lastPathComponent)
-            : safeRoot
-        run(title: "解压 \(arc.name) → \(safeDest.lastPathComponent)",
-            note: note,
-            reveal: Prefs.openAfterExtract ? safeDest : nil) { line, progress in
-            ArchiveEngine.extract(arc.url, to: safeDest, onLine: line, onProgress: progress)
+        let folder = toNewFolder ? FinderExtractionService.folderName(for: arc.url) : nil
+        run(title: "解压 \(arc.name)", note: note, reveal: Prefs.openAfterExtract, cancelSafe: true) { line, progress in
+            ArchiveEngine.extractForUser(arc.url, root: safeRoot, folder: folder,
+                                         onLine: line, onProgress: progress)
         }
     }
 
@@ -1034,7 +1037,7 @@ final class AppModel: ObservableObject {
             opSheet = OpSheet(title: "测试", detail: "请先选中一个压缩包")
             return
         }
-        run(title: "测试完整性 \(arc.name)") { line, progress in
+        run(title: "测试完整性 \(arc.name)", cancelSafe: true) { line, progress in
             ArchiveEngine.test(arc.url, onLine: line, onProgress: progress)
         }
     }
@@ -1045,10 +1048,21 @@ final class AppModel: ObservableObject {
             opSheet = OpSheet(title: "安全删除", detail: "请先选中要删除的项目")
             return
         }
-        run(title: "安全删除 \(targets.count) 个项目（\(Prefs.securePasses) 遍覆写）") { line, progress in
+        guard !isBrowsingArchive, !busy else { return }
+        let passes = Prefs.securePasses
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "永久删除这 \(targets.count) 个项目？"
+        let names = targets.prefix(5).map(\.lastPathComponent).joined(separator: "\n")
+        alert.informativeText = names + (targets.count > 5 ? "\n…" : "")
+            + "\n\n将覆写 \(passes) 遍后删除，无法撤销。遇到文件夹或链接会停止。此操作无法清除备份或快照中的副本。"
+        alert.addButton(withTitle: "取消").keyEquivalent = "\r"
+        alert.addButton(withTitle: "永久删除").hasDestructiveAction = true
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        run(title: "安全删除 \(targets.count) 个项目（\(passes) 遍覆写）") { line, progress in
             var last = ArchiveEngine.Result(output: "", status: 0)
             for t in targets {
-                last = ArchiveEngine.secureDelete(t, passes: Prefs.securePasses, onLine: line, onProgress: progress)
+                last = ArchiveEngine.secureDelete(t, passes: passes, onLine: line, onProgress: progress)
                 if !last.ok { break }
             }
             return last

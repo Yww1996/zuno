@@ -138,7 +138,7 @@ struct ContentView: View {
 
                 Button { model.beginConvert() } label: {
                     Label("转换", systemImage: "arrow.triangle.2.circlepath")
-                }.disabled(model.selectedArchives.isEmpty).help("把压缩包转换为其他格式")
+                }.disabled(model.selectedArchives.isEmpty).help("7z 转为 ZIP，其他格式转为 7z")
 
                 Button { model.beginExtract(toNewFolder: false) } label: {
                     Label("解压", systemImage: "tray.and.arrow.up")
@@ -154,7 +154,7 @@ struct ContentView: View {
 
                 Button(role: .destructive) { model.beginSecureDelete() } label: {
                     Label("安全删除", systemImage: "trash.slash")
-                }.disabled(model.selection.isEmpty).help("3 遍覆写后删除")
+                }.disabled(model.selection.isEmpty).help("确认后覆写并永久删除")
             }
         }
     }
@@ -380,15 +380,6 @@ private final class ArchiveDragPromise: NSObject, NSFilePromiseProviderDelegate 
     let inner: String
     let item: FileItem
     weak var model: AppModel?
-    // Serialize extraction jobs so progress and 7z processes don't compete.
-    private static let queue: OperationQueue = {
-        let queue = OperationQueue()
-        queue.name = "com.yww.pea27.drag-out"
-        queue.maxConcurrentOperationCount = 1
-        queue.qualityOfService = .userInitiated
-        return queue
-    }()
-
     init(archive: URL, inner: String, item: FileItem, model: AppModel) {
         self.archive = archive
         self.inner = inner
@@ -396,7 +387,7 @@ private final class ArchiveDragPromise: NSObject, NSFilePromiseProviderDelegate 
         self.model = model
     }
 
-    func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue { Self.queue }
+    func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue { ArchiveJob.deliveries }
 
     func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider,
                              fileNameForType fileType: String) -> String { item.name }
@@ -404,11 +395,13 @@ private final class ArchiveDragPromise: NSObject, NSFilePromiseProviderDelegate 
     func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, writePromiseTo destination: URL,
                              completionHandler: @escaping (Error?) -> Void) {
         let name = item.name
+        let id = UUID()
+        DispatchQueue.main.async { [weak model] in model?.beginDelivery(id) }
+        defer { DispatchQueue.main.async { [weak model] in model?.endDelivery(id) } }
         let report: (Int, String?) -> Void = { [weak model] percent, detail in
-            DispatchQueue.main.async { model?.reportProgress(percent, detail) }
+            DispatchQueue.main.async { model?.deliveryProgress(id, percent, detail) }
         }
         report(0, name)
-        defer { report(-1, nil) }
         do {
             try ArchiveEntryExport.withExtractedEntry(archive, path: inner, onProgress: { percent, detail in
                 report(min(99, percent), detail)
@@ -418,6 +411,7 @@ private final class ArchiveDragPromise: NSObject, NSFilePromiseProviderDelegate 
             }
             completionHandler(nil)
             DispatchQueue.main.async { [weak model] in
+                guard model?.busy == false else { return }
                 model?.lastResult = "✅ 已复制「\(name)」"
             }
         } catch {
@@ -642,6 +636,7 @@ struct OperationLogSheet: View {
             Divider()
             HStack {
                 Spacer()
+                if model.cancellable { Button("取消当前任务") { model.cancelCurrent() } }
                 Button(model.busy ? "运行中…" : "关闭") { model.opSheet = nil }
                     .keyboardShortcut(.defaultAction)
                     .disabled(model.busy)
@@ -759,8 +754,12 @@ private struct ProgressSheet: View {
                 ProgressView().progressViewStyle(.linear).frame(width: 340)
                 Text("正在准备…").font(.system(size: 11.5)).foregroundStyle(.secondary)
             }
-            Text("完成后自动关闭。")
-                .font(.system(size: 11)).foregroundStyle(.tertiary)
+            HStack {
+                Text(model.queuedCount > 0 ? "另有 \(model.queuedCount) 项等待处理" : "完成后自动关闭。")
+                    .font(.system(size: 11)).foregroundStyle(.tertiary).monospacedDigit()
+                Spacer()
+                if model.cancellable { Button("取消当前任务") { model.cancelCurrent() } }
+            }
         }
         .padding(22)
         .frame(width: 384)

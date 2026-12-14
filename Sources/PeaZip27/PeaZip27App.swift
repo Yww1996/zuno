@@ -119,8 +119,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @MainActor
+    static var hasPendingWork: Bool {
+        model?.busy == true || (model?.dragCount ?? 0) > 0 ||
+            ArchiveJob.deliveries.operationCount > 0 || FinderExtractionService.shared.pendingCount > 0 || EngineUpdater.shared.state.isWorking
+    }
+
+    @MainActor
     static func finishBackgroundServicesIfIdle() {
-        guard FinderExtractionService.shared.pendingCount == 0 else { return }
+        guard NSApp != nil, (backgroundOnly || terminateAfterServices), !hasPendingWork else { return }
         if backgroundOnly || terminateAfterServices {
             #if DEBUG
             ServiceLaunchProbe.finished()
@@ -201,7 +207,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// A Service invocation simply relaunches the app.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         MainActor.assumeIsolated {
-            if FinderExtractionService.shared.pendingCount > 0 {
+            if Self.hasPendingWork {
                 Self.terminateAfterServices = true
                 return false
             }
