@@ -25,11 +25,12 @@ enum LegacyZipNames {
     /// Keep the existing per-entry recovery for these unusual mixed archives.
     static func canExtractAsGB18030(_ url: URL) -> Bool {
         guard let records = readNames(in: url) else { return false }
-        return !records.contains(where: \.unflaggedUTF8)
+        return !records.contains { $0.unflaggedUTF8 || $0.encrypted }
     }
 
     private struct NameRecord {
         let name: String
+        let encrypted: Bool
         let legacy: Bool
         let unflaggedUTF8: Bool
     }
@@ -72,7 +73,7 @@ enum LegacyZipNames {
                 name = decodeGB18030(raw)
                 legacy = true
             }
-            names.append(NameRecord(name: name, legacy: legacy, unflaggedUTF8: unflaggedUTF8))
+            names.append(NameRecord(name: name, encrypted: flag & 1 != 0, legacy: legacy, unflaggedUTF8: unflaggedUTF8))
             off += 46 + nlen + xlen + clen
         }
         return names

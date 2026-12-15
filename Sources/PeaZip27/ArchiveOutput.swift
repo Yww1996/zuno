@@ -9,7 +9,7 @@ extension ArchiveEngine {
         let base = ext.isEmpty ? target.lastPathComponent : target.deletingPathExtension().lastPathComponent
         for i in 1...10_000 {
             let name = base + (i == 1 ? "" : " (\(i))") + (ext.isEmpty ? "" : ".\(ext)")
-            let candidate = target.deletingLastPathComponent().appendingPathComponent(name)
+            let candidate = target.deletingLastPathComponent().appendingPathComponent(name, isDirectory: directory)
             if renamex_np(source.path, candidate.path, UInt32(RENAME_EXCL)) == 0 { return candidate }
             let code = errno
             if code == EEXIST { continue }
@@ -40,6 +40,14 @@ extension ArchiveEngine {
     static func extractForUser(_ archive: URL, paths: [String] = [], root: URL, folder: String?,
                                onLine: ((String) -> Void)? = nil,
                                onProgress: ((Int, String?) -> Void)? = nil) -> Result {
+        ArchivePassword.read(archive) {
+            extractAttempt(archive, paths: paths, root: root, folder: folder, onLine: onLine, onProgress: onProgress)
+        }
+    }
+
+    private static func extractAttempt(_ archive: URL, paths: [String], root: URL, folder: String?,
+                                       onLine: ((String) -> Void)?,
+                                       onProgress: ((Int, String?) -> Void)?) -> Result {
         staged(in: root) { scratch in
             var result = paths.isEmpty
                 ? extract(archive, to: scratch, onLine: onLine, onProgress: onProgress)
@@ -48,7 +56,20 @@ extension ArchiveEngine {
             guard ArchiveJob.current?.beginCommit() != false else { throw CancellationError() }
             if let folder {
                 let name = ["", ".", ".."].contains(folder) ? "解压文件" : folder
-                result.savedURL = try publish(scratch, as: root.appendingPathComponent(name), directory: true)
+                // Inspect actual output, including hidden siblings. Never flatten a link,
+                // a selection, or a differently named folder.
+                var source = scratch
+                if paths.isEmpty {
+                    let children = try FileManager.default.contentsOfDirectory(at: scratch,
+                        includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                    if children.count == 1, let child = children.first, child.lastPathComponent == name {
+                        let values = try child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                        if values.isDirectory == true && values.isSymbolicLink == false {
+                            source = child
+                        }
+                    }
+                }
+                result.savedURL = try publish(source, as: root.appendingPathComponent(name), directory: true)
             } else {
                 let items = try FileManager.default.contentsOfDirectory(at: scratch, includingPropertiesForKeys: [.isDirectoryKey])
                 for child in items {

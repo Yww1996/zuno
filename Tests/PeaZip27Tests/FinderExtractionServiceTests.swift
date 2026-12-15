@@ -57,7 +57,10 @@ final class FinderExtractionServiceTests: XCTestCase {
         try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: false)
         try FileManager.default.createSymbolicLink(at: desktop.appendingPathComponent("照片"),
                                                    withDestinationURL: outside)
-        let output = try FinderExtractionService.reserveFolder(named: "照片", under: desktop)
+        let archive = try makeArchive("照片.zip")
+        let results = try FinderExtractionService.perform([archive], destination: .desktop,
+                                                          desktop: desktop, downloads: root)
+        let output = try XCTUnwrap(results.first)
         XCTAssertEqual(output.lastPathComponent, "照片 (2)")
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: outside.path).isEmpty)
     }

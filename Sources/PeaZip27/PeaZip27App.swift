@@ -573,13 +573,14 @@ struct PeaZip27App: App {
                         .disabled(model.selection.isEmpty)
                         .keyboardShortcut("e", modifiers: [.command])
                     Button("全部解压…") { model.extractFromOpenArchive(selectedOnly: false) }
+                    Button("全部解压到…") { model.chooseExtractionDestination() }
                     Divider()
                     Button("关闭压缩包") { model.exitArchive() }
                         .keyboardShortcut("w", modifiers: [.command])
                 } else {
                     Button("添加到压缩包…") { model.beginAdd() }
                         .keyboardShortcut("n", modifiers: [.command, .shift])
-                    Button("解压到…") { model.beginExtract() }
+                    Button("解压到…") { model.chooseExtractionDestination() }
                         .keyboardShortcut("e", modifiers: [.command])
                     Button("测试完整性") { model.beginTest() }
                         .keyboardShortcut("t", modifiers: [.command])

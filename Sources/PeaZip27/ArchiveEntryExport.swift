@@ -27,12 +27,15 @@ enum ArchiveEntryExport {
         }
     }
 
-    static func withExtractedEntry(_ archive: URL, path: String,
+    static func withExtractedEntry(_ archive: URL, path: String, interactive: Bool = false,
                                    onProgress: ((Int, String?) -> Void)? = nil,
                                    _ use: (URL) throws -> Void) throws {
-        try withExtractedEntries(archive, paths: [path], onProgress: onProgress) { files in
-            try use(files[0])
+        func extract() throws {
+            try withExtractedEntries(archive, paths: [path], onProgress: onProgress) { files in
+                try use(files[0])
+            }
         }
+        if interactive { try ArchivePassword.interactive { try extract() } } else { try extract() }
     }
 
     private static func withExtractedEntries(_ archive: URL, paths: [String],
@@ -48,8 +51,10 @@ enum ArchiveEntryExport {
         try fm.createDirectory(at: scratch, withIntermediateDirectories: false,
                                attributes: [.posixPermissions: 0o700])
         defer { try? fm.removeItem(at: scratch) }
-        let result = ArchiveEngine.extractEntries(archive, paths: paths, to: scratch,
-                                                   onLine: nil, onProgress: onProgress)
+        let result = ArchivePassword.read(archive) {
+            ArchiveEngine.extractEntries(archive, paths: paths, to: scratch, onLine: nil, onProgress: onProgress)
+        }
+        if result.cancelledPassword { throw CancellationError() }
         guard result.ok else { throw Failure.extraction(result.output.split(separator: "\n").suffix(10).joined(separator: "\n")) }
         let root = scratch.resolvingSymlinksInPath().path + "/"
         let sources = try paths.map { path in

@@ -65,7 +65,7 @@ struct ContentView: View {
         .alert(item: $model.dragFailure) { problem in
             Alert(title: Text(problem.title), message: Text(problem.detail), dismissButton: .default(Text("好")))
         }
-        .background(ProgressPopup(active: model.busy && model.opSheet == nil))
+        .background(ProgressPopup(active: model.busy && !model.askingForPassword && model.opSheet == nil))
     }
 
     // MARK: - Toolbar (SF Symbols = vector, crisp at any scale)
@@ -141,8 +141,8 @@ struct ContentView: View {
                 }.disabled(model.selectedArchives.isEmpty).help("7z 转为 ZIP，其他格式转为 7z")
 
                 Button { model.beginExtract(toNewFolder: false) } label: {
-                    Label("解压", systemImage: "tray.and.arrow.up")
-                }.disabled(model.selectedArchives.isEmpty).help("解压到当前文件夹")
+                    Label(model.selectedArchives.count > 1 ? "批量解压" : "解压", systemImage: "tray.and.arrow.up")
+                }.disabled(model.selectedArchives.isEmpty).help(model.selectedArchives.count > 1 ? "每个压缩包分别解压到独立文件夹" : "解压到当前文件夹")
 
                 Button { model.beginExtract(toNewFolder: true) } label: {
                     Label("解压到新文件夹", systemImage: "folder.badge.plus")
@@ -229,6 +229,7 @@ struct ContentView: View {
                 Button("添加文件…") { model.addFilesToOpenArchive() }
                     .disabled(!model.canModifyOpenArchive)
                 Button("全部解压…") { model.extractFromOpenArchive(selectedOnly: false) }
+                Button("全部解压到…") { model.chooseExtractionDestination() }
                 Divider()
                 Button("关闭压缩包") { model.exitArchive() }
             } else if !urls.isEmpty {
@@ -238,8 +239,11 @@ struct ContentView: View {
                     model.open(item)
                 }
                 Divider()
-                Button("解压到新文件夹") { model.beginExtract(toNewFolder: true) }
-                    .disabled(model.selectedArchives.isEmpty)
+                let count = model.items.filter { urls.contains($0.url) && $0.isArchive && !$0.isDirectory }.count
+                Button(count > 1 ? "分别解压到新文件夹（\(count) 个）" : "解压到新文件夹") {
+                    model.beginExtract(toNewFolder: true, urls: urls)
+                }.disabled(count == 0)
+                Button("解压到…") { model.chooseExtractionDestination(urls) }.disabled(count == 0)
                 Button("测试完整性") { model.beginTest() }
                     .disabled(model.selectedArchives.isEmpty)
                 Divider()
@@ -400,7 +404,7 @@ private final class ArchiveDragPromise: NSObject, NSFilePromiseProviderDelegate 
         }
         report(0, name)
         do {
-            try ArchiveEntryExport.withExtractedEntry(archive, path: inner, onProgress: { percent, detail in
+            try ArchiveEntryExport.withExtractedEntry(archive, path: inner, interactive: true, onProgress: { percent, detail in
                 report(min(99, percent), detail)
             }) { source in
                 report(99, "正在写入目标文件夹…")
@@ -411,6 +415,8 @@ private final class ArchiveDragPromise: NSObject, NSFilePromiseProviderDelegate 
                 guard model?.busy == false else { return }
                 model?.lastResult = "✅ 已复制「\(name)」"
             }
+        } catch is CancellationError {
+            completionHandler(CocoaError(.userCancelled))
         } catch {
             let detail = error.localizedDescription
             appLog.error("拖出失败: \(detail, privacy: .private)")

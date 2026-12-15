@@ -122,6 +122,7 @@ final class AppModel: ObservableObject {
     @Published var opSheet: OpSheet?
     @Published var logLines: [String] = []
     @Published private(set) var busy = false
+    @Published var askingForPassword = false
     @Published private(set) var queuedCount = 0
     @Published private(set) var cancellable = false
     @Published private(set) var dragCount = 0
@@ -129,6 +130,7 @@ final class AppModel: ObservableObject {
     private var activeJob: ArchiveJob?
     private var deliveries = Set<UUID>()
     private var failures: [String] = []
+    private var queueSummary: [String] = []
 
     func cancelCurrent() {
         guard cancellable, let activeJob else { return }
@@ -228,7 +230,9 @@ final class AppModel: ObservableObject {
     // when you only wanted to see what is in there. Instead the archive is opened and the
     // list shows its entries, like Bandizip / PeaZip's own browser.
 
-    @Published var openArchive: URL?
+    @Published var openArchive: URL? {
+        didSet { ArchivePassword.browsing(openArchive) }
+    }
     @Published var archivePath: String = ""
 
     var isBrowsingArchive: Bool { openArchive != nil }
@@ -268,8 +272,25 @@ final class AppModel: ObservableObject {
         let generation = listGeneration
         guard let archive = openArchive else { return }
         let inner = archivePath
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let entries = ArchiveEngine.entries(in: archive)
+        ArchiveJob.queue.async { [weak self] in
+            let listing = ArchivePassword.$prompt.withValue({ [weak self] url, retry in
+                let valid = DispatchQueue.main.sync {
+                    self?.listGeneration == generation && self?.openArchive == archive
+                }
+                guard valid else { return nil }
+                return ArchivePassword.ask(url, retry: retry)
+            }) {
+                ArchivePassword.read(archive) { ArchiveEngine.listing(archive) }
+            }
+            if listing.cancelledPassword {
+                DispatchQueue.main.async {
+                    guard let self, self.listGeneration == generation, self.openArchive == archive else { return }
+                    self.exitArchive()
+                    self.lastResult = "已取消打开压缩包"
+                }
+                return
+            }
+            let entries = ArchiveEngine.entries(in: archive, listingResult: listing)
             let items = AppModel.children(of: entries, archive: archive, under: inner)
             // A protected file (inside another app's container — WeChat, QQ) is not an error
             // as far as 7-Zip is concerned: it just reports nothing. An empty listing for a
@@ -373,7 +394,9 @@ final class AppModel: ObservableObject {
         previewDir = tmp
         // quiet: peeking at a file should not throw a modal sheet over the window
         run(title: "打开 \(item.name)", quiet: true) { line, progress in
-            let r = ArchiveEngine.extractEntries(archive, paths: [inner], to: tmp, onLine: line, onProgress: progress)
+            let r = ArchivePassword.read(archive) {
+                ArchiveEngine.extractEntries(archive, paths: [inner], to: tmp, onLine: line, onProgress: progress)
+            }
             if r.ok {
                 let f = tmp.appendingPathComponent(inner)
                 DispatchQueue.main.async {
@@ -469,14 +492,7 @@ final class AppModel: ObservableObject {
     }
 
     func chooseDestinationForArchiveSelection(_ urls: Set<URL>) {
-        let panel = NSOpenPanel()
-        panel.title = "选择解压位置"
-        panel.prompt = "解压到此处"
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.canCreateDirectories = true
-        panel.allowsMultipleSelection = false
-        guard panel.runModal() == .OK, let directory = panel.url else { return }
+        guard let directory = extractionDestination() else { return }
         exportArchiveSelection(urls, to: directory, label: directory.lastPathComponent)
     }
 
@@ -498,7 +514,8 @@ final class AppModel: ObservableObject {
                     line("已保存：\(output.lastPathComponent)")
                 }
                 return .init(output: "", status: 0)
-            } catch {
+            } catch is CancellationError { return .passwordCancelled }
+            catch {
                 return .init(output: error.localizedDescription, status: 1)
             }
         }
@@ -855,7 +872,7 @@ final class AppModel: ObservableObject {
     }
 
     var selectedItems: [FileItem] { items.filter { selection.contains($0.url) } }
-    var selectedArchives: [FileItem] { selectedItems.filter(\.isArchive) }
+    var selectedArchives: [FileItem] { selectedItems.filter { $0.isArchive && !$0.isDirectory } }
 
     // MARK: - Operations
 
@@ -900,7 +917,9 @@ final class AppModel: ObservableObject {
             }
         }
         ArchiveJob.queue.async {
-            let r = ArchiveJob.$current.withValue(cancelSafe ? job : nil) { work(append, report) }
+            let r = ArchiveJob.$current.withValue(cancelSafe ? job : nil) {
+                ArchivePassword.interactive { work(append, report) }
+            }
             let completed = job.beginCommit()
             DispatchQueue.main.async {
                 guard self.activeJob === job else { return }
@@ -909,7 +928,7 @@ final class AppModel: ObservableObject {
                 self.currentOp = nil
                 self.progress = nil
                 self.progressDetail = nil
-                if !completed {
+                if !completed || r.cancelledPassword {
                     self.logLines.append("已取消")
                     self.lastResult = "已取消 \(title)"
                 } else if r.ok {
@@ -925,12 +944,23 @@ final class AppModel: ObservableObject {
                     self.failures.append("❌ \(title)（退出码 \(r.status)）\n" +
                         r.output.split(separator: "\n").suffix(12).joined(separator: "\n"))
                 }
+                if !quiet {
+                    let state = !completed || r.cancelledPassword ? "已取消" : (r.ok ? "已完成" : "失败")
+                    self.queueSummary.append("\(state) · \(title)" + (r.savedURL.map { " → \($0.path)" } ?? ""))
+                }
                 if !self.pending.isEmpty {
                     let next = self.pending.removeFirst()
                     self.queuedCount = self.pending.count
                     next()
                     return
                 }
+                if self.queueSummary.count > 1 {
+                    self.logLines += self.queueSummary
+                    let skipped = self.queueSummary.filter { $0.hasPrefix("已取消") }.count
+                    let count = self.queueSummary.count - skipped - self.failures.count
+                    self.lastResult = "已完成 \(max(0, count)) 项" + (skipped > 0 ? "，已取消 \(skipped) 项" : "")
+                }
+                self.queueSummary.removeAll()
                 if !self.failures.isEmpty {
                     self.logLines += self.failures
                     self.lastResult = "❌ \(self.failures.count) 项操作失败"
@@ -991,26 +1021,67 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func beginExtract(toNewFolder: Bool = false) {
-        guard let arc = selectedArchives.first else {
-            opSheet = OpSheet(title: "解压", detail: "请先选中一个压缩包")
+    private func extractionDestination() -> URL? {
+        let panel = NSOpenPanel()
+        panel.title = "选择解压位置"
+        panel.prompt = "解压到此处"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.identifier = NSUserInterfaceItemIdentifier("ZunoExtractionDestination")
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    func chooseExtractionDestination(_ urls: Set<URL>? = nil) {
+        guard openArchive != nil || items.contains(where: {
+            (urls ?? selection).contains($0.url) && $0.isArchive && !$0.isDirectory
+        }) else {
+            opSheet = OpSheet(title: "解压", detail: "请先选中一个或多个压缩包")
             return
         }
-        let (safeRoot, note) = Self.writableRoot(for: arc.url)
-        let folder = toNewFolder ? FinderExtractionService.folderName(for: arc.url) : nil
-        run(title: "解压 \(arc.name)", note: note, reveal: Prefs.openAfterExtract, cancelSafe: true) { line, progress in
-            ArchiveEngine.extractForUser(arc.url, root: safeRoot, folder: folder,
-                                         onLine: line, onProgress: progress)
+        guard let root = extractionDestination() else { return }
+        if let archive = openArchive {
+            extractArchives([archive], toNewFolder: true, destination: root)
+        } else {
+            beginExtract(toNewFolder: true, urls: urls, destination: root)
+        }
+    }
+
+    func beginExtract(toNewFolder: Bool = false, urls: Set<URL>? = nil, destination: URL? = nil) {
+        let chosen = urls ?? selection
+        let archives = items.filter { chosen.contains($0.url) && $0.isArchive && !$0.isDirectory }.map(\.url)
+        guard !archives.isEmpty else {
+            opSheet = OpSheet(title: "解压", detail: "请先选中一个或多个压缩包")
+            return
+        }
+        extractArchives(archives, toNewFolder: toNewFolder, destination: destination)
+    }
+
+    private func extractArchives(_ archives: [URL], toNewFolder: Bool, destination: URL?) {
+        let batch = archives.count > 1
+        for (index, archive) in archives.enumerated() {
+            let (root, note) = destination.map { ($0, nil as String?) } ?? Self.writableRoot(for: archive)
+            let folder = toNewFolder || batch ? FinderExtractionService.folderName(for: archive) : nil
+            let prefix = batch ? "\(index + 1)/\(archives.count) · " : ""
+            run(title: "解压 \(prefix)\(archive.lastPathComponent)", note: note,
+                reveal: Prefs.openAfterExtract && index == archives.count - 1, cancelSafe: true) { line, progress in
+                ArchiveEngine.extractForUser(archive, root: root, folder: folder,
+                                             onLine: line, onProgress: progress)
+            }
         }
     }
 
     func beginTest() {
-        guard let arc = selectedArchives.first else {
+        let archives = selectedArchives
+        guard !archives.isEmpty else {
             opSheet = OpSheet(title: "测试", detail: "请先选中一个压缩包")
             return
         }
-        run(title: "测试完整性 \(arc.name)", cancelSafe: true) { line, progress in
-            ArchiveEngine.test(arc.url, onLine: line, onProgress: progress)
+        for arc in archives {
+            run(title: "测试完整性 \(arc.name)", cancelSafe: true) { line, progress in
+                ArchiveEngine.test(arc.url, onLine: line, onProgress: progress)
+            }
         }
     }
 

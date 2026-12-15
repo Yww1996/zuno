@@ -10,7 +10,7 @@ macOS 原生归档工具 · 原 peazip-macos 项目的延续
 
 ![macOS 15+](https://img.shields.io/badge/macOS-15%2B-1B2534?style=flat-square)
 ![Swift 6](https://img.shields.io/badge/Swift-6.4-2C7BEA?style=flat-square)
-![version 0.54](https://img.shields.io/badge/version-0.54-0B4FC0?style=flat-square)
+![version 0.55](https://img.shields.io/badge/version-0.55-0B4FC0?style=flat-square)
 ![license MIT](https://img.shields.io/badge/license-MIT-4C8C4A?style=flat-square)
 
 </div>
@@ -49,6 +49,8 @@ macOS 原生归档工具 · 原 peazip-macos 项目的延续
 | **访达右键服务** | 压缩为 ZIP、压缩为 7z、解压到新文件夹、解压到桌面、测试压缩包完整性，共 5 项。两个解压入口均后台执行，不弹主界面和进度窗，失败时才提示；同名文件夹自动另建，避免覆盖 |
 | **受保护位置自动处理** | 微信 / QQ 等应用文件夹系统禁止写入 —— 自动改到 `~/Downloads` 并说明原因，而不是抛一个 `status=2` |
 | **排除规则** | macOS 垃圾文件、隐藏文件（默认开）、Windows 冗余文件、自定义通配符 |
+| **密码解压** | 加密包按需弹出密码框。浏览期间仅在内存中复用当前包的密码，退出该包即清除。批量解压时取消密码输入仅跳过当前包 |
+| **批量及智能解压** | 多选压缩包时分别创建文件夹。整包解压到新文件夹时，若唯一的顶层目录与目标同名则只保留一层。右键“解压到…”可指定目录 |
 | **任务管理** | 主窗口任务依次执行，显示等待数量。新建压缩包、主窗口常规解压、转换和完整性测试可在保存前取消。直接编辑原包、拖出、覆写删除和后台解压不支持中断 |
 | **同名保护** | 新建压缩包、转换和主窗口解压自动编号。解压到当前目录时，同名顶层文件夹也会单独编号 |
 | **引擎自更新** | 对照 PeaZip 官方发布项的 SHA-256 校验镜像，在副本中测试引擎并验证签名，成功后再切换 |
@@ -157,7 +159,7 @@ $APP --engine-check          # 检查引擎更新（不下载）
 
 <div align="center">
 
-**当前版本 `0.54`**
+**当前版本 `0.55`**
 
 </div>
 

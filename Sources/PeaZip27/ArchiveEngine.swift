@@ -69,7 +69,7 @@ enum ArchiveEngine {
     /// CARRIAGE RETURN, not a newline, so a newline-only splitter swallows every one of them
     /// and progress appears to never arrive — the percent is parsed from the \r fragments.
     @discardableResult
-    static func run(_ tool: URL, _ arguments: [String],
+    static func run(_ tool: URL, _ arguments: [String], input: String? = nil,
                     onLine: ((String) -> Void)? = nil,
                     onProgress: ((Int, String?) -> Void)? = nil) -> Result {
         let p = Process()
@@ -140,13 +140,19 @@ enum ArchiveEngine {
         // Drain on this worker before waiting. No asynchronous reader can race a
         // completion, truncate the tail or publish progress into the next job.
         let job = ArchiveJob.current
-        p.standardInput = FileHandle.nullDevice
+        let stdin = input == nil ? nil : Pipe()
+        if let stdin { p.standardInput = stdin } else { p.standardInput = FileHandle.nullDevice }
         do {
             if let job { try job.launch(p) } else { try p.run() }
         } catch is CancellationError {
             return Result(output: "已取消", status: -1)
         } catch {
             return Result(output: "无法启动 \(tool.path)：\(error.localizedDescription)", status: -1)
+        }
+        if let stdin, let input {
+            // One bounded line. Close immediately so a second prompt cannot hang.
+            try? stdin.fileHandleForWriting.write(contentsOf: Data((input + "\n").utf8))
+            try? stdin.fileHandleForWriting.close()
         }
         while true {
             let data = pipe.fileHandleForReading.availableData
@@ -321,7 +327,7 @@ enum ArchiveEngine {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         // -bb1, not -bsp1: the engine's own percentage never survives a pipe.
         let track = progressTracker(entries: entries(in: archive), selecting: nil, onProgress: onProgress)
-        let res = run(z, ["x", archive.path, "-o\(dir.path)", "-y", "-bb1"],
+        let res = run(z, ["x", archive.path, "-o\(dir.path)", "-y", "-bb1"], input: ArchivePassword.input(for: archive),
                       onLine: { l in onLine?(l); track(l) }, onProgress: nil)
         if res.ok { renameLegacyOutput(in: dir, archive: archive) }
         return res
@@ -331,7 +337,10 @@ enum ArchiveEngine {
     static func test(_ archive: URL, onLine: ((String) -> Void)?,
                     onProgress: ((Int, String?) -> Void)? = nil) -> Result {
         guard let z = sevenZip else { return Result(output: "找不到 7z 引擎", status: -1) }
-        return run(z, ["t", archive.path, "-bsp1"], onLine: onLine, onProgress: onProgress)
+        return ArchivePassword.read(archive) {
+            run(z, ["t", archive.path, "-bsp1"], input: ArchivePassword.input(for: archive),
+                onLine: onLine, onProgress: onProgress)
+        }
     }
 
     /// `7z l` — used to show what is inside without extracting.
@@ -422,14 +431,18 @@ enum ArchiveEngine {
     /// `7z l -slt` — one record per entry as `Key = Value` lines, blank line between
     /// records. The first record describes the archive itself, so it is skipped (it is
     /// the only one carrying a `Type` key and a Path equal to the archive).
-    static func entries(in archive: URL) -> [Entry] {
-        guard let z = sevenZip else { return [] }
+    static func listing(_ archive: URL) -> Result {
+        guard let z = sevenZip else { return Result(output: "找不到 7z 引擎", status: -1) }
+        return run(z, ["l", "-slt", archive.path], input: ArchivePassword.input(for: archive))
+    }
+
+    static func entries(in archive: URL, listingResult: Result? = nil) -> [Entry] {
         let fmt = DateFormatter()
         fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
         fmt.locale = Locale(identifier: "en_US_POSIX")
 
         var out: [Entry] = []
-        for block in run(z, ["l", "-slt", archive.path]).output
+        for block in (listingResult ?? listing(archive)).output
             .components(separatedBy: "\n\n") {
             var dict: [String: String] = [:]
             for line in block.split(separator: "\n") {
@@ -499,7 +512,7 @@ enum ArchiveEngine {
         let operands = engineOperands(paths, in: archive)
         args.append(contentsOf: operands)
         let track = progressTracker(entries: entries(in: archive), selecting: paths, onProgress: onProgress)
-        let res = run(z, args, onLine: { l in onLine?(l); track(l) }, onProgress: nil)
+        let res = run(z, args, input: ArchivePassword.input(for: archive), onLine: { l in onLine?(l); track(l) }, onProgress: nil)
         if res.ok { renameLegacyOutput(in: dir, archive: archive) }
         return res
     }

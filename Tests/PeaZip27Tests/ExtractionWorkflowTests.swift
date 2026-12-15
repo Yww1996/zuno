@@ -1,0 +1,145 @@
+import XCTest
+import Combine
+@testable import PeaZip27
+
+final class ExtractionWorkflowTests: XCTestCase {
+    private let fm = FileManager.default
+    private var root: URL!
+    private var out: URL!
+    private let password = "test pass !&='55"
+    private let payload = Data("压缩包内容".utf8)
+
+    override func setUpWithError() throws {
+        root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        out = root.appendingPathComponent("out", isDirectory: true)
+        try fm.createDirectory(at: out, withIntermediateDirectories: true)
+    }
+    override func tearDownWithError() throws {
+        ArchivePassword.browsing(nil)
+        try fm.removeItem(at: root)
+    }
+
+    private func make(_ name: String, folder: String? = nil, encrypted: Bool = false,
+                      sibling: Bool = false) throws -> URL {
+        let url = root.appendingPathComponent(name)
+        let z = try XCTUnwrap(ArchiveEngine.sevenZip)
+        let source = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let directory = folder.map { source.appendingPathComponent($0, isDirectory: true) } ?? source
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        let file = directory.appendingPathComponent("数据.txt")
+        try payload.write(to: file)
+        var args = ["a"]
+        if encrypted { args += ["-p", url.pathExtension == "zip" ? "-mem=AES256" : "-mhe=on"] }
+        args += [url.path, folder == nil ? file.path : directory.path]
+        if sibling {
+            let hidden = source.appendingPathComponent(".hidden")
+            try payload.write(to: hidden)
+            args.append(hidden.path)
+        }
+        let secret = url.pathExtension == "7z" ? "样本 " + password : password
+        let packed = ArchiveEngine.run(z, args, input: encrypted ? secret + "\n" + secret : nil)
+        XCTAssertTrue(packed.ok, packed.output)
+        return url
+    }
+
+    func testPasswordRetryZIPAndHidden7z() throws {
+        for name in ["保密.zip", "隐藏.7z"] {
+            let archive = try make(name, encrypted: true)
+            var prompts = [Bool](), lines = [String]()
+            let result = ArchivePassword.$prompt.withValue({ url, retry in
+                XCTAssertEqual(url, archive)
+                prompts.append(retry)
+                if prompts.count > 2 { return nil }
+                return retry ? (url.pathExtension == "7z" ? "样本 " : "") + self.password : "wrong"
+            }) {
+                ArchiveEngine.extractForUser(archive, root: out, folder: name, onLine: { lines.append($0) })
+            }
+            XCTAssertTrue(result.ok, result.output)
+            XCTAssertEqual(prompts, [false, true])
+            XCTAssertFalse((lines.joined() + result.output).contains(password))
+            XCTAssertEqual(try Data(contentsOf: out.appendingPathComponent(name + "/数据.txt")), payload)
+            XCTAssertNil(ArchivePassword.input(for: archive))
+        }
+    }
+
+    func testHeaderListingUnlockOnlyWhileBrowsing() throws {
+        let archive = try make("加密.7z", encrypted: true)
+        ArchivePassword.browsing(archive)
+        var prompts = 0
+        try ArchivePassword.$prompt.withValue({ _, _ in
+            prompts += 1
+            return prompts == 1 ? "样本 " + self.password : nil
+        }) {
+            let listing = ArchivePassword.read(archive) { ArchiveEngine.listing(archive) }
+            XCTAssertTrue(listing.ok, listing.output)
+            XCTAssertEqual(ArchiveEngine.entries(in: archive, listingResult: listing).map(\.path), ["数据.txt"])
+            try ArchiveEntryExport.withExtractedEntry(archive, path: "数据.txt") { url in
+                XCTAssertEqual(try Data(contentsOf: url), payload)
+            }
+            XCTAssertTrue(ArchiveEngine.test(archive, onLine: nil).ok)
+        }
+        XCTAssertEqual(prompts, 1)
+        XCTAssertNil(ArchivePassword.input(for: root.appendingPathComponent("other.7z")))
+        ArchivePassword.browsing(nil)
+        XCTAssertNil(ArchivePassword.input(for: archive))
+    }
+
+    func testCancelledPasswordLeavesNoFilesAndContinues() throws {
+        let first = try make("跳过.zip", encrypted: true)
+        let next = try make("继续.zip")
+        let outputs = try ArchivePassword.$prompt.withValue({ _, _ in nil }) {
+            try FinderExtractionService.perform([first, next], destination: .desktop, desktop: out, downloads: root)
+        }
+        XCTAssertEqual(outputs.map(\.lastPathComponent), ["继续"])
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: out.path), ["继续"])
+    }
+
+    func testSmartFolderAndCollision() throws {
+        let archive = try make("项目.zip", folder: "项目")
+        for name in ["项目", "项目 (2)"] {
+            let outputs = try FinderExtractionService.perform([archive], destination: .desktop, desktop: out, downloads: root)
+            let saved = try XCTUnwrap(outputs.first)
+            XCTAssertEqual(saved.lastPathComponent, name)
+            XCTAssertEqual(try Data(contentsOf: saved.appendingPathComponent("数据.txt")), payload)
+        }
+    }
+
+    func testKeepHiddenSiblingsAndDifferentNames() throws {
+        let a = try make("项目.zip", folder: "项目", sibling: true)
+        let b = try make("其他.zip", folder: "内部")
+        _ = try FinderExtractionService.perform([a,b], destination: .desktop, desktop: out, downloads: root)
+        for path in ["项目/项目/数据.txt", "项目/.hidden", "其他/内部/数据.txt"] {
+            XCTAssertEqual(try Data(contentsOf: out.appendingPathComponent(path)), payload)
+        }
+    }
+
+    func testDamagedArchiveDoesNotBlockNext() throws {
+        let bad = root.appendingPathComponent("损坏.zip")
+        try payload.write(to: bad)
+        let good = try make("成功.zip")
+        XCTAssertThrowsError(try FinderExtractionService.perform([bad,good], destination: .desktop,
+                                                                desktop: out, downloads: root)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("损坏.zip"))
+        }
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: out.path), ["成功"])
+    }
+
+    @MainActor
+    func testMainWindowBatchUsesIndependentFolders() async throws {
+        let a = try make("第一.zip")
+        let b = try make("第二.zip")
+        let model = AppModel()
+        model.items = [a,b].map { FileItem(url: $0, name: $0.lastPathComponent, isDirectory: false,
+                                           size: 100, modified: .distantPast) }
+        model.selection = [a,b]
+        let done = expectation(description: "both jobs complete")
+        let observer = model.$busy.dropFirst().filter { !$0 }.sink { _ in done.fulfill() }
+        model.beginExtract(destination: out)
+        XCTAssertEqual(model.queuedCount, 1)
+        await fulfillment(of: [done], timeout: 8)
+        withExtendedLifetime(observer) {}
+        for folder in ["第一","第二"] {
+            XCTAssertEqual(try Data(contentsOf: out.appendingPathComponent(folder + "/数据.txt")), payload)
+        }
+    }
+}
