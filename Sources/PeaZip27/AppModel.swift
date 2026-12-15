@@ -47,11 +47,11 @@ struct FileItem: Identifiable, Hashable {
         if isDirectory { return "文件夹" }
         let e = url.pathExtension.lowercased()
         if e.isEmpty { return "文件" }
-        if isArchive { return "压缩包" }
+        if Self.archiveExtensions.contains(e) { return "压缩包" }
         switch e {
         case "docx", "doc": return "Word 文稿"
         case "xlsx", "xls": return "Excel 表格"
-        case "pptx", "ppt": return "Keynote 演示"
+        case "pptx", "ppt": return "PowerPoint 演示"
         case "pdf": return "PDF 文稿"
         case "png", "jpg", "jpeg", "gif", "webp", "tiff", "heic": return "图像"
         case "mp4", "mov", "mkv": return "影片"
@@ -75,34 +75,6 @@ struct FileItem: Identifiable, Hashable {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd HH:mm"
         return f.string(from: modified)
-    }
-
-    var symbol: String {
-        if isDirectory { return "folder.fill" }
-        if isArchive { return "doc.zipper" }
-        switch url.pathExtension.lowercased() {
-        case "docx", "doc", "pdf", "txt", "md", "rtf": return "doc.text.fill"
-        case "xlsx", "xls", "csv": return "tablecells.fill"
-        case "pptx", "ppt", "key": return "rectangle.on.rectangle.fill"
-        case "png", "jpg", "jpeg", "gif", "webp", "tiff", "heic": return "photo.fill"
-        case "mp4", "mov", "mkv": return "film.fill"
-        case "mp3", "wav", "flac", "m4a": return "music.note"
-        case "app": return "app.fill"
-        default: return "doc.fill"
-        }
-    }
-
-    var tint: Color {
-        if isDirectory { return .accentColor }
-        if isArchive { return .orange }
-        switch url.pathExtension.lowercased() {
-        case "docx", "doc": return .blue
-        case "xlsx", "xls", "csv": return .green
-        case "pptx", "ppt": return .orange
-        case "pdf": return .red
-        case "png", "jpg", "jpeg", "gif", "webp", "heic": return .purple
-        default: return .secondary
-        }
     }
 }
 

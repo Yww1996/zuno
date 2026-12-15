@@ -181,9 +181,7 @@ struct ContentView: View {
         Table(displayed, selection: $model.selection, sortOrder: $sortOrder) {
             TableColumn("名称", value: \.name) { item in
                 HStack(spacing: 7) {
-                    Image(systemName: item.symbol)
-                        .foregroundStyle(model.selection.contains(item.url) ? Color.white : item.tint)
-                        .frame(width: 16)
+                    FileListIcon(item: item)
                     Text(item.name).lineLimit(1)
                 }
                 .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
@@ -335,8 +333,7 @@ private final class FileRowDragView: NSView, NSDraggingSource {
                 writer = entry.url as NSURL
             }
             let draggingItem = NSDraggingItem(pasteboardWriter: writer)
-            let image = NSImage(systemSymbolName: entry.symbol, accessibilityDescription: entry.name)
-                ?? NSWorkspace.shared.icon(forFile: entry.url.path)
+            let image = FileListIconStore.image(for: entry)
             draggingItem.setDraggingFrame(NSRect(x: 0, y: 0, width: 26, height: 26), contents: image)
             draggingItems.append(draggingItem)
         }
