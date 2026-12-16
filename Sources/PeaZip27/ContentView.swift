@@ -1,8 +1,10 @@
 import SwiftUI
+import QuickLook
 import UniformTypeIdentifiers
 
 struct ContentView: View {
     @EnvironmentObject private var model: AppModel
+    @StateObject private var preview = FileQuickLook()
     @State private var sidebarSel: URL?
     @State private var query = ""
     @State private var sortOrder = [KeyPathComparator(\FileItem.name)]
@@ -29,6 +31,10 @@ struct ContentView: View {
                              ? "/" : model.currentURL.lastPathComponent)
             .navigationSubtitle(model.statusText)
         }
+        .quickLookPreview($preview.url)
+        .onChange(of: model.selection) { preview.close() }
+        .onChange(of: query) { preview.close() }
+        .onDisappear { preview.close() }
         .toolbar { toolbarContent }
         // A single window keeps the seamless unified toolbar. Native window tabs need
         // AppKit's standard chrome instead of the split view's transparent toolbar layout.
@@ -50,7 +56,10 @@ struct ContentView: View {
             query = ""
             model.selection.removeAll()
         }
-        .onChange(of: model.openArchive) { _, _ in query = "" }
+        .onChange(of: model.openArchive) {
+            preview.close()
+            query = ""
+        }
         // These live in the toolbar now, so they have to take effect immediately rather
         // than only at next launch.
         .onChange(of: model.showHidden) { _, _ in model.reload() }
@@ -198,6 +207,31 @@ struct ContentView: View {
                 .width(min: 110, ideal: 136)
         }
         .environment(\.defaultMinListRowHeight, 26)
+        .onKeyPress(.space, phases: [.down]) { key in
+            guard key.modifiers.isDisjoint(with: [.command, .option, .control, .shift]) else { return .ignored }
+            if preview.loading || preview.url != nil {
+                DispatchQueue.main.async { preview.close() }
+                return .handled
+            }
+            guard !model.busy, let item = previewItem, !item.isDirectory,
+                  filtered.contains(where: { $0.url == item.url }) else { return .ignored }
+            // SwiftUI delivers key presses during view updates.
+            DispatchQueue.main.async {
+                guard model.selection == [item.url], !model.busy else { return }
+                preview.show(item, archive: model.openArchive) { model.dragFailure = $0 }
+            }
+            return .handled
+        }
+        .overlay {
+            if preview.loading {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("正在准备预览…")
+                    Button("取消") { preview.close() }.keyboardShortcut(.cancelAction)
+                }
+                .padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+            }
+        }
         // Dropping files onto the window adds them into the open archive (the file
         // manager case is deliberately not handled: silently copying files around a
         // folder on a stray drop is not something a user asked for).
@@ -207,6 +241,13 @@ struct ContentView: View {
             return true
         }
         .contextMenu(forSelectionType: URL.self) { urls in
+            if urls.count == 1, let item = model.items.first(where: { urls.contains($0.url) && !$0.isDirectory }) {
+                Button("快速查看", systemImage: "eye") {
+                    preview.show(item, archive: model.openArchive) { model.dragFailure = $0 }
+                }
+                .disabled(model.busy || preview.loading)
+                Divider()
+            }
             if model.isBrowsingArchive {
                 if !urls.isEmpty {
                     // A guaranteed way in, independent of double-click semantics.

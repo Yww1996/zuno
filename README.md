@@ -10,7 +10,7 @@ macOS 原生归档工具 · 原 peazip-macos 项目的延续
 
 ![macOS 15+](https://img.shields.io/badge/macOS-15%2B-1B2534?style=flat-square)
 ![Swift 6](https://img.shields.io/badge/Swift-6.4-2C7BEA?style=flat-square)
-![version 0.55](https://img.shields.io/badge/version-0.55-0B4FC0?style=flat-square)
+![version 0.56](https://img.shields.io/badge/version-0.56-0B4FC0?style=flat-square)
 ![license MIT](https://img.shields.io/badge/license-MIT-4C8C4A?style=flat-square)
 
 </div>
@@ -43,6 +43,7 @@ macOS 原生归档工具 · 原 peazip-macos 项目的延续
 |---|---|
 | **压缩包内浏览** | 双击压缩包**进包看内容**（不再直接解压）；面包屑逐层进入，7z 的扁平列表被折叠成文件夹，大小按含子项聚合 |
 | **包内直接增删** | 不解压就能往包里加文件、删文件。ZIP / 7z / TAR 可写；**RAR 明确只读**并给出中文提示，而不是静默失败 |
+| **快速查看** | 选中一个文件按空格，或右键选择“快速查看”。包内文件按需提取，关闭后清理预览副本。支持的格式取决于 macOS 和已安装的快速查看扩展 |
 | **图片预览** | 主界面右侧预览选中的本地图片或压缩包内图片，显示像素尺寸与文件信息；可用工具栏按钮或 ⌥⌘P 收起/展开。多帧图片显示静态预览 |
 | **中文 ZIP 兼容** | Windows 中文编码 ZIP 在创建文件前正确解码名称，避免乱码和名称过长导致的解压失败；适用于主界面、拖出文件和访达后台解压 |
 | **拖拽** | 直接拖动文件名或图标到桌面 / 访达即可解压，支持多选和完整文件夹；双击仍可进入文件夹。使用 macOS 文件承诺机制，松开后提取并交付，保留中文文件名与子目录；拖进窗口 = 加入当前包 |
@@ -159,7 +160,7 @@ $APP --engine-check          # 检查引擎更新（不下载）
 
 <div align="center">
 
-**当前版本 `0.55`**
+**当前版本 `0.56`**
 
 </div>
 
