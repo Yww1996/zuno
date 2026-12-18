@@ -32,7 +32,22 @@ struct ContentView: View {
             .navigationSubtitle(model.statusText)
         }
         .quickLookPreview($preview.url)
-        .onChange(of: model.selection) { preview.close() }
+        .background {
+            if preview.url != nil {
+                PreviewArrowKeys(preview: preview) { down in
+                    guard !model.busy, let current = preview.target,
+                          let item = FileQuickLook.neighbor(in: displayed, from: current, down: down)
+                    else { return }
+                    model.selection = [item.url]
+                    preview.show(item, archive: model.openArchive) { model.dragFailure = $0 }
+                }
+                .frame(width: 0, height: 0)
+            }
+        }
+        .onChange(of: model.selection) {
+            guard let target = preview.target, model.selection != [target] else { return }
+            preview.close()
+        }
         .onChange(of: query) { preview.close() }
         .onDisappear { preview.close() }
         .toolbar { toolbarContent }

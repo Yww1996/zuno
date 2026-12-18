@@ -47,6 +47,62 @@ final class FileQuickLookTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
     }
 
+    @MainActor func testRapidArchiveSwitchAndDismissal() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let archive = root.appendingPathComponent("preview.zip")
+        let rows = try ["a.txt", "b.txt", "c.txt"].map { name in
+            try Data(name.utf8).write(to: root.appendingPathComponent(name))
+            return FileItem(url: archive.appendingPathComponent(name), name: name, isDirectory: false,
+                            size: 5, modified: Date(), entryPath: name)
+        }
+        let files = rows.map { root.appendingPathComponent($0.name) }
+        XCTAssertTrue(ArchiveEngine.add(sources: files, to: archive, format: .zip, onLine: nil).ok)
+        let preview = FileQuickLook()
+        func show(_ index: Int) {
+            preview.show(rows[index], archive: archive) { XCTFail($0.detail) }
+        }
+        func drain() async {
+            await withCheckedContinuation { c in
+                ArchiveJob.queue.async { DispatchQueue.main.async { c.resume() } }
+            }
+        }
+        show(0)
+        await drain()
+        let first = try XCTUnwrap(preview.url)
+        show(1)
+        show(0)
+        show(2)
+        XCTAssertEqual(preview.url, first)
+        await drain()
+        let last = try XCTUnwrap(preview.url)
+        XCTAssertEqual(try Data(contentsOf: last), Data("c.txt".utf8))
+        XCTAssertFalse(fm.fileExists(atPath: first.path))
+        show(1)
+        preview.url = nil
+        await drain()
+        XCTAssertNil(preview.url)
+        XCTAssertNil(preview.target)
+        XCTAssertFalse(preview.loading)
+        XCTAssertFalse(fm.fileExists(atPath: last.path))
+    }
+
+    func testNeighborRespectsVisibleOrderAndSkipsFolders() {
+        func row(_ name: String, folder: Bool = false) -> FileItem {
+            FileItem(url: URL(fileURLWithPath: "/" + name), name: name,
+                     isDirectory: folder, size: 0, modified: Date())
+        }
+        let z = row("z"), a = row("a")
+        let rows = [z, row("folder", folder: true), a]
+        XCTAssertEqual(FileQuickLook.neighbor(in: rows, from: z.url, down: true), a)
+        XCTAssertEqual(FileQuickLook.neighbor(in: rows, from: a.url, down: false), z)
+        XCTAssertNil(FileQuickLook.neighbor(in: rows, from: a.url, down: true))
+        XCTAssertNil(FileQuickLook.neighbor(in: rows, from: z.url, down: false))
+        XCTAssertNil(FileQuickLook.neighbor(in: [a], from: z.url, down: true))
+    }
+
     @MainActor func testSpaceInFileTable() async throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["ZUNO_PREVIEW_UI_TEST"] == "1")
         _ = NSApplication.shared
@@ -63,10 +119,12 @@ final class FileQuickLookTests: XCTestCase {
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try fm.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: root) }
-        let file = root.appendingPathComponent("预览测试.txt")
+        let file = root.appendingPathComponent("01.txt")
         try Data("preview".utf8).write(to: file)
         let archive = root.appendingPathComponent("test.zip")
-        XCTAssertTrue(ArchiveEngine.add(sources: [file], to: archive, format: .zip, onLine: nil).ok)
+        let next = root.appendingPathComponent("02.txt")
+        try Data("second".utf8).write(to: next)
+        XCTAssertTrue(ArchiveEngine.add(sources: [file, next], to: archive, format: .zip, onLine: nil).ok)
         model.enterArchive(archive)
         for _ in 0..<40 {
             if model.items.contains(where: { $0.entryPath == file.lastPathComponent }) { break }
@@ -92,8 +150,28 @@ final class FileQuickLookTests: XCTestCase {
         let url = try XCTUnwrap(item.previewItemURL)
         XCTAssertEqual(url.lastPathComponent, file.lastPathComponent)
         XCTAssertEqual(try Data(contentsOf: url), Data("preview".utf8))
+        func arrow(_ down: Bool) throws {
+            let key = down ? "\u{F701}" : "\u{F700}"
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero,
+                modifierFlags: [.function, .numericPad], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: panel.windowNumber, context: nil, characters: key,
+                charactersIgnoringModifiers: key, isARepeat: false, keyCode: down ? 125 : 126))
+            NSApp.sendEvent(event)
+        }
+        try arrow(true)
+        try await Task.sleep(for: .seconds(1))
+        let second = try XCTUnwrap(panel.currentPreviewItem?.previewItemURL)
+        XCTAssertEqual(try Data(contentsOf: second), Data("second".utf8))
+        XCTAssertFalse(fm.fileExists(atPath: url.path))
+        try arrow(false)
+        try arrow(true)
+        try arrow(false)
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(model.selection, [row.url])
+        let last = try XCTUnwrap(panel.currentPreviewItem?.previewItemURL)
+        XCTAssertEqual(last.lastPathComponent, file.lastPathComponent)
         panel.close()
         try await Task.sleep(for: .milliseconds(700))
-        XCTAssertFalse(fm.fileExists(atPath: url.path))
+        XCTAssertFalse(fm.fileExists(atPath: last.path))
     }
 }
