@@ -66,15 +66,17 @@ struct FileItem: Identifiable, Hashable {
         // A filesystem folder has no meaningful size, but an archive folder does: it was
         // aggregated from the entries beneath it, so show it.
         if isDirectory && !(fromArchive && size > 0) { return "—" }
-        let f = ByteCountFormatter()
-        f.countStyle = .file
-        return f.string(fromByteCount: size)
+        return ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
     }
 
-    var dateText: String {
+    private static let dateFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd HH:mm"
-        return f.string(from: modified)
+        return f
+    }()
+
+    var dateText: String {
+        modified == .distantPast ? "—" : Self.dateFormatter.string(from: modified)
     }
 }
 
@@ -114,6 +116,7 @@ final class AppModel: ObservableObject {
     /// listing could overwrite a fresher one (exactly what happens right after deleting
     /// entries — the stale list reappears). codex review #4.
     private var listGeneration = 0
+    @Published private(set) var isListing = false
     @Published var forwardStack: [URL] = []
     @Published var ascending = true
     @Published var showHidden = false
@@ -294,6 +297,7 @@ final class AppModel: ObservableObject {
         let generation = listGeneration
         guard let archive = openArchive else { return }
         let inner = archivePath
+        isListing = true
         ArchiveJob.queue.async { [weak self] in
             let stamp = ArchiveSnapshot.Stamp(archive)
             if let cached, cached.stamp == stamp {
@@ -301,6 +305,7 @@ final class AppModel: ObservableObject {
                 DispatchQueue.main.async {
                     guard let self, self.listGeneration == generation,
                           self.openArchive == archive, self.archivePath == inner else { return }
+                    self.isListing = false
                     self.items = rows
                 }
                 return
@@ -369,6 +374,7 @@ final class AppModel: ObservableObject {
                         detail: "\(archive.lastPathComponent) 位于受系统保护的位置（微信 / QQ 等应用的文件夹），Zuno 没有读取权限。\n\n打开「系统设置 → 隐私与安全性 → 完全磁盘访问权限」，点 + 添加 Zuno 并打开开关，之后重新打开这个压缩包。")
                     appLog.notice("读取被系统拦截，已提示用户授权完全磁盘访问")
                 }
+                self.isListing = false
                 self.snapshot = fresh
                 self.items = items
             }
@@ -842,6 +848,9 @@ final class AppModel: ObservableObject {
         // While an archive is open the list belongs to it; a filesystem rescan would
         // replace archive entries with the containing folder's contents.
         if isBrowsingArchive { return }
+        listGeneration &+= 1
+        let generation = listGeneration
+        isListing = true
         let dir = currentURL
         let hidden = showHidden
         let asc = ascending
@@ -852,8 +861,9 @@ final class AppModel: ObservableObject {
                 // scan was in flight, and publishing afterwards would replace the archive
                 // listing with the folder's contents (currentURL is unchanged in that
                 // case, so the path check alone is not enough).
-                guard let self, !self.isBrowsingArchive,
+                guard let self, !self.isBrowsingArchive, self.listGeneration == generation,
                       self.currentURL.path == dir.path else { return }
+                self.isListing = false
                 self.items = scanned
             }
         }

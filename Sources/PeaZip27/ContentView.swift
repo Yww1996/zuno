@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 struct ContentView: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var preview = FileQuickLook()
     @State private var sidebarSel: URL?
     @State private var query = ""
@@ -12,6 +13,7 @@ struct ContentView: View {
     @AppStorage("showImagePreview") private var showImagePreview = true
 
     var body: some View {
+        let rows = displayed
         NavigationSplitView {
             SidebarView(selection: $sidebarSel)
                 .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 240)
@@ -19,17 +21,17 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 PathBar()
                 Divider()
-                fileList
+                fileList(rows)
                 Divider()
-                StatusBar()
+                StatusBar(matchCount: query.isEmpty ? nil : rows.count)
             }
             .background(Color(nsColor: .controlBackgroundColor))
             // Window title = current folder. Gives the window an identity in Mission
             // Control / the window menu, and makes "did a Finder double-click actually
             // navigate?" checkable from outside the process.
-            .navigationTitle(model.currentURL.lastPathComponent.isEmpty
-                             ? "/" : model.currentURL.lastPathComponent)
-            .navigationSubtitle(model.statusText)
+            .navigationTitle(model.openArchive?.lastPathComponent ??
+                             (model.currentURL.lastPathComponent.isEmpty ? "/" : model.currentURL.lastPathComponent))
+            .toolbar { toolbarContent }
         }
         .quickLookPreview($preview.url)
         .background {
@@ -48,9 +50,15 @@ struct ContentView: View {
             guard let target = preview.target, model.selection != [target] else { return }
             preview.close()
         }
-        .onChange(of: query) { preview.close() }
+        .onChange(of: query) {
+            preview.close()
+            if !query.isEmpty, !model.selection.isEmpty {
+                let visible = Set(filtered.map(\.url))
+                model.selection.formIntersection(visible)
+            }
+        }
+        .onChange(of: model.archivePath) { query = "" }
         .onDisappear { preview.close() }
-        .toolbar { toolbarContent }
         // A single window keeps the seamless unified toolbar. Native window tabs need
         // AppKit's standard chrome instead of the split view's transparent toolbar layout.
         .toolbarBackground(windowTabBarVisible ? .visible : .hidden, for: .windowToolbar)
@@ -78,7 +86,6 @@ struct ContentView: View {
         // These live in the toolbar now, so they have to take effect immediately rather
         // than only at next launch.
         .onChange(of: model.showHidden) { _, _ in model.reload() }
-        .onChange(of: model.ascending) { _, _ in model.reload() }
         .sheet(item: $model.opSheet) { sheet in
             if sheet.title.hasPrefix("添加到压缩包") && !model.busy && model.logLines.isEmpty {
                 AddArchiveSheet()
@@ -96,91 +103,131 @@ struct ContentView: View {
 
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
-        ToolbarItem(placement: .primaryAction) {
+        let inArchive = model.isBrowsingArchive
+        let selected = model.selection.count
+        let archives = inArchive || selected == 0 ? 0 : model.selectedArchives.count
+        ToolbarItemGroup(placement: .navigation) {
+            Button("后退", systemImage: "chevron.backward") { model.goBack() }
+                .disabled(!model.canGoBack).help("后退")
+            Button("前进", systemImage: "chevron.forward") { model.goForward() }
+                .disabled(!model.canGoForward).help("前进")
+            Button("上一级", systemImage: "arrow.up") { model.goUp() }
+                .disabled(!model.canGoUp).help("返回上一级")
+        }
+
+        ToolbarItemGroup(placement: .automatic) {
+            if inArchive {
+                Button("添加文件", systemImage: "plus.circle") { model.addFilesToOpenArchive() }
+                    .disabled(!model.canModifyOpenArchive)
+                    .help(model.modifyHint ?? "添加文件到当前压缩包")
+            } else {
+                Button("压缩", systemImage: "archivebox") { model.beginAdd() }
+                    .disabled(model.busy || model.isListing)
+                    .help(selected == 0 ? "压缩当前文件夹" : "压缩选中的 \(selected) 项")
+            }
+            Menu {
+                if inArchive {
+                    Button("解压选中项到…", systemImage: "folder") {
+                        model.chooseDestinationForArchiveSelection(model.selection)
+                    }.disabled(selected == 0)
+                    Button("解压选中项到桌面", systemImage: "desktopcomputer") {
+                        model.extractSelectionToDesktop(model.selection)
+                    }.disabled(selected == 0)
+                    Divider()
+                    Button("全部解压", systemImage: "tray.and.arrow.down") {
+                        model.extractFromOpenArchive(selectedOnly: false)
+                    }
+                    Button("全部解压到…", systemImage: "folder.badge.plus") {
+                        model.chooseExtractionDestination()
+                    }
+                } else {
+                    if archives == 1 {
+                        Button("解压到当前文件夹", systemImage: "folder") {
+                            model.beginExtract(toNewFolder: false)
+                        }
+                    }
+                    Button(archives > 1 ? "分别解压到新文件夹" : "解压到新文件夹",
+                           systemImage: "folder.badge.plus") {
+                        model.beginExtract(toNewFolder: true)
+                    }
+                    Button("解压到…", systemImage: "ellipsis") { model.chooseExtractionDestination() }
+                }
+            } label: {
+                Label(extractTitle, systemImage: "tray.and.arrow.down")
+            } primaryAction: {
+                if inArchive { model.extractFromOpenArchive(selectedOnly: selected > 0) }
+                else { model.beginExtract(toNewFolder: false) }
+            }
+            .disabled(model.isListing || (!inArchive && archives == 0))
+            .help(inArchive ? extractTitle : (archives > 1 ? "分别解压到独立文件夹" : "解压到当前文件夹"))
+
+            Button("快速查看", systemImage: "eye") {
+                if let item = previewItem {
+                    preview.show(item, archive: model.openArchive) { model.dragFailure = $0 }
+                }
+            }
+            .disabled(model.busy || model.isListing || preview.loading || previewItem?.isDirectory != false)
+            .help("快速查看选中文件（空格）")
+
+            Menu {
+                if !inArchive {
+                    Button("转换格式", systemImage: "arrow.triangle.2.circlepath") { model.beginConvert() }
+                        .disabled(archives == 0)
+                    Button("测试完整性", systemImage: "checkmark.seal") { model.beginTest() }
+                        .disabled(archives == 0)
+                    Divider()
+                    Toggle("显示隐藏文件", isOn: $model.showHidden)
+                }
+                Button("反转当前排序", systemImage: "arrow.up.arrow.down") {
+                    guard !sortOrder.isEmpty else { return }
+                    sortOrder[0].order = sortOrder[0].order == .forward ? .reverse : .forward
+                }
+                Button("刷新列表", systemImage: "arrow.clockwise") {
+                    inArchive ? model.loadArchiveEntries() : model.reload()
+                }.disabled(model.isListing)
+                Divider()
+                if inArchive {
+                    Button("从压缩包删除…", systemImage: "trash", role: .destructive) {
+                        model.deleteSelectedFromOpenArchive()
+                    }.disabled(selected == 0 || !model.canModifyOpenArchive)
+                } else {
+                    Button("安全删除…", systemImage: "trash.slash", role: .destructive) {
+                        model.beginSecureDelete()
+                    }.disabled(selected == 0)
+                }
+            } label: {
+                Label("更多操作", systemImage: "ellipsis.circle")
+            }
+            .menuIndicator(.hidden)
+            .disabled(model.isListing)
+            .help("更多操作与显示选项")
+        }
+        ToolbarItem(placement: .automatic) {
             Button {
-                showImagePreview.toggle()
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                    showImagePreview.toggle()
+                }
             } label: {
                 Label("图片预览", systemImage: "sidebar.right")
                     .symbolVariant(showImagePreview ? .fill : .none)
+                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
             }
             .help(showImagePreview ? "收起图片预览" : "显示图片预览")
             .keyboardShortcut("p", modifiers: [.command, .option])
         }
-        ToolbarItemGroup(placement: .navigation) {
-            Button { model.goBack() } label: { Image(systemName: "chevron.backward") }
-                .disabled(!model.canGoBack).help("后退")
-            Button { model.goForward() } label: { Image(systemName: "chevron.forward") }
-                .disabled(!model.canGoForward).help("前进")
-            Button { model.goUp() } label: { Image(systemName: "arrow.up") }
-                .disabled(!model.canGoUp).help("向上")
-            // View options used to live only in Settings and needed a relaunch to take
-            // effect, which made them look broken.
-            Menu {
-                Toggle("显示隐藏文件", isOn: $model.showHidden)
-                Toggle("反向排列", isOn: $model.ascending)
-                Divider()
-                Button("刷新列表") { model.isBrowsingArchive ? model.loadArchiveEntries() : model.reload() }
-            } label: {
-                Image(systemName: "eye")
+        if inArchive {
+            ToolbarItem(placement: .automatic) {
+                Button("关闭压缩包", systemImage: "xmark.circle") { model.exitArchive() }
+                    .help("关闭压缩包，回到文件夹")
             }
-            .menuIndicator(.hidden)
-            .help("显示选项")
         }
+    }
+
+    private var extractTitle: String {
         if model.isBrowsingArchive {
-            // Archive browsing: file-management actions make no sense here (the paths are
-            // inside the archive), so the toolbar becomes extract/edit-oriented.
-            ToolbarItemGroup {
-                Button { model.addFilesToOpenArchive() } label: {
-                    Label("添加文件", systemImage: "plus.circle")
-                }
-                .disabled(!model.canModifyOpenArchive)
-                .help(model.modifyHint ?? "把文件或文件夹添加进这个压缩包（也可直接拖进来）")
-
-                Button(role: .destructive) { model.deleteSelectedFromOpenArchive() } label: {
-                    Label("删除", systemImage: "trash")
-                }
-                .disabled(model.selection.isEmpty || !model.canModifyOpenArchive)
-                .help(model.modifyHint ?? "从压缩包中删除选中的内容")
-
-                Button { model.extractFromOpenArchive(selectedOnly: true) } label: {
-                    Label("解压选中", systemImage: "tray.and.arrow.up")
-                }.disabled(model.selection.isEmpty).help("把选中的内容解压出来")
-
-                Button { model.extractFromOpenArchive(selectedOnly: false) } label: {
-                    Label("全部解压", systemImage: "square.and.arrow.down.on.square")
-                }.help("把整个压缩包解压到旁边的同名文件夹")
-
-                Button { model.exitArchive() } label: {
-                    Label("关闭", systemImage: "xmark.circle")
-                }.help("关闭压缩包，回到文件夹")
-            }
-        } else {
-            ToolbarItemGroup {
-                Button { model.beginAdd() } label: {
-                    Label("添加", systemImage: "archivebox")
-                }.help("把选中项添加到压缩包")
-
-                Button { model.beginConvert() } label: {
-                    Label("转换", systemImage: "arrow.triangle.2.circlepath")
-                }.disabled(model.selectedArchives.isEmpty).help("7z 转为 ZIP，其他格式转为 7z")
-
-                Button { model.beginExtract(toNewFolder: false) } label: {
-                    Label(model.selectedArchives.count > 1 ? "批量解压" : "解压", systemImage: "tray.and.arrow.up")
-                }.disabled(model.selectedArchives.isEmpty).help(model.selectedArchives.count > 1 ? "每个压缩包分别解压到独立文件夹" : "解压到当前文件夹")
-
-                Button { model.beginExtract(toNewFolder: true) } label: {
-                    Label("解压到新文件夹", systemImage: "folder.badge.plus")
-                }.disabled(model.selectedArchives.isEmpty)
-
-                Button { model.beginTest() } label: {
-                    Label("测试", systemImage: "checkmark.seal")
-                }.disabled(model.selectedArchives.isEmpty).help("测试压缩包完整性")
-
-                Button(role: .destructive) { model.beginSecureDelete() } label: {
-                    Label("安全删除", systemImage: "trash.slash")
-                }.disabled(model.selection.isEmpty).help("确认后覆写并永久删除")
-            }
+            return model.selection.isEmpty ? "全部解压" : "解压选中的 \(model.selection.count) 项"
         }
+        return "解压"
     }
 
     // MARK: - File list
@@ -201,28 +248,33 @@ struct ContentView: View {
         filtered.sorted(using: sortOrder)
     }
 
-    private var fileList: some View {
-        let rows = displayed
+    private func fileList(_ rows: [FileItem]) -> some View {
         return Table(rows, selection: $model.selection, sortOrder: $sortOrder) {
             TableColumn("名称", value: \.name) { item in
                 HStack(spacing: 7) {
                     FileListIcon(item: item)
-                    Text(item.name).lineLimit(1)
+                    FileNameLabel(name: item.name, query: query)
                 }
                 .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
                 .overlay {
                     FileRowDragSurface(item: item, visibleItems: rows, model: model)
                 }
-                .help(item.fromArchive ? "拖到桌面或访达即可解压；双击进入或打开" : "拖到访达即可拷贝")
-            }
-            TableColumn("类型", value: \.kind) { Text($0.kind).foregroundStyle(.secondary) }
-                .width(min: 80, ideal: 110)
-            TableColumn("大小", value: \.size) { Text($0.sizeText).monospacedDigit().foregroundStyle(.secondary) }
-                .width(min: 60, ideal: 84)
-            TableColumn("修改日期", value: \.modified) { Text($0.dateText).monospacedDigit().foregroundStyle(.secondary) }
-                .width(min: 110, ideal: 136)
+                .help(item.name + (item.fromArchive ? "\n双击打开，拖至访达解压" : "\n双击打开，拖至访达拷贝"))
+            }.width(min: 120, ideal: 184)
+            TableColumn("类型", value: \.kind) { Text($0.kind).lineLimit(1).foregroundStyle(.secondary) }
+                .width(min: 66, ideal: 84)
+            TableColumn("大小", value: \.size) { Text($0.sizeText).monospacedDigit().lineLimit(1).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .trailing) }
+                .width(min: 58, ideal: 72)
+            TableColumn("修改日期", value: \.modified) { Text($0.dateText).monospacedDigit().lineLimit(1).foregroundStyle(.secondary) }
+                .width(min: 130, ideal: 134)
         }
         .environment(\.defaultMinListRowHeight, 26)
+        .alternatingRowBackgrounds(rows.count > 1 ? .enabled : .disabled)
+        .disabled(model.isListing)
+        .overlay {
+            ListFeedback(loading: model.isListing, empty: rows.isEmpty,
+                         archive: model.isBrowsingArchive, query: $query)
+        }
         .onKeyPress(.space, phases: [.down]) { key in
             guard key.modifiers.isDisjoint(with: [.command, .option, .control, .shift]) else { return .ignored }
             if preview.loading || preview.url != nil {
@@ -564,6 +616,8 @@ private struct SidebarLocationIcon: View {
 // MARK: - Path bar
 
 struct PathBar: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovered: String?
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
@@ -571,44 +625,58 @@ struct PathBar: View {
         // inside the row closure (e.g. for `.count`) adds a dependency that keeps
         // invalidating this view.
         let items = model.crumbs
-        return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 2) {
-                ForEach(Array(items.enumerated()), id: \.element.id) { idx, c in
-                    if idx > 0 {
-                        Image(systemName: "chevron.compact.right")
-                            .font(.system(size: 9))
-                            .foregroundStyle(.tertiary)
-                    }
-                    Button {
-                        if let inner = c.innerPath {
-                            model.goToArchivePath(inner)
-                        } else {
-                            model.go(to: c.url)
+        return ScrollViewReader { reader in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 2) {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { idx, c in
+                        if idx > 0 {
+                            Image(systemName: "chevron.compact.right")
+                                .font(.system(size: 9))
+                                .foregroundStyle(.tertiary)
                         }
-                    } label: {
-                        HStack(spacing: 5) {
-                            if idx == 0 {
-                                Image(systemName: "desktopcomputer").font(.system(size: 11))
-                            } else if c.innerPath == "" {
-                                Image(systemName: "doc.zipper")
-                                    .font(.system(size: 11)).foregroundStyle(.orange)
-                            } else if c.innerPath != nil {
-                                Image(systemName: "folder.fill")
-                                    .font(.system(size: 11)).foregroundStyle(.orange)
+                        Button {
+                            if let inner = c.innerPath {
+                                model.goToArchivePath(inner)
+                            } else {
+                                model.go(to: c.url)
                             }
-                            Text(c.name)
-                                .font(.system(size: 12.5,
-                                              weight: idx == items.count - 1 ? .semibold : .regular))
+                        } label: {
+                            HStack(spacing: 6) {
+                                if idx == 0 {
+                                    Image(systemName: "desktopcomputer").font(.system(size: 11))
+                                } else if c.innerPath == "" {
+                                    Image(systemName: "doc.zipper")
+                                        .font(.system(size: 11)).foregroundStyle(Color.accentColor)
+                                } else if c.innerPath != nil {
+                                    Image(systemName: "folder.fill")
+                                        .font(.system(size: 11)).foregroundStyle(Color.accentColor)
+                                }
+                                Text(c.name)
+                                    .font(.system(size: 12.5,
+                                                  weight: idx == items.count - 1 ? .semibold : .regular))
+                            }
+                            .padding(.horizontal, 7).padding(.vertical, 3)
+                            .background(idx == items.count - 1 || hovered == c.id
+                                        ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.clear),
+                                        in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                         }
-                        .padding(.horizontal, 7).padding(.vertical, 3)
-                        .background(idx == items.count - 1
-                                    ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.clear),
-                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .buttonStyle(.plain)
+                        .id(c.id)
+                        .onHover { inside in
+                            if inside { hovered = c.id }
+                            else if hovered == c.id { hovered = nil }
+                        }
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered == c.id)
                     }
-                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 6)
+            }
+            .onChange(of: items.last?.id, initial: true) { old, current in
+                guard let current else { return }
+                withAnimation(reduceMotion || old == current ? nil : .easeOut(duration: 0.18)) {
+                    reader.scrollTo(current, anchor: .trailing)
                 }
             }
-            .padding(.horizontal, 12).padding(.vertical, 6)
         }
     }
 }
@@ -616,28 +684,33 @@ struct PathBar: View {
 // MARK: - Status bar
 
 struct StatusBar: View {
+    let matchCount: Int?
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
         HStack(spacing: 10) {
-            // Live progress while an operation runs. It lives in the status bar rather than a
-            // modal panel: extraction should not block the window.
             if let p = model.progress {
-                ProgressView(value: p)
-                    .progressViewStyle(.linear)
-                    .frame(width: 120)
-                Text("\(Int((p * 100).rounded()))%")
-                    .font(.system(size: 11.5)).monospacedDigit()
-                    .foregroundStyle(.secondary)
-                if let estimate = model.estimate { RemainingTime(estimate: estimate) }
-                if let d = model.progressDetail, !d.isEmpty {
-                    Text(d).font(.system(size: 11.5)).foregroundStyle(.secondary)
-                        .lineLimit(1).truncationMode(.middle)
-                        .frame(maxWidth: 260, alignment: .leading)
-                }
+                TaskMeter(value: p).frame(width: 100)
+                TaskPercent(value: p).font(.system(size: 11.5))
+                if let estimate = model.estimate { RemainingTime(estimate: estimate).layoutPriority(1) }
+                Text(model.progressDetail ?? model.statusText)
+                    .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+            } else {
+                let summary = model.busy ? model.statusText : matchCount.map {
+                    "匹配 \($0) 项，共 \(model.items.count) 项"
+                } ?? model.statusText
+                Text(summary)
+                    .font(.system(size: 11.5)).monospacedDigit().foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle).help(summary)
             }
-            Text(model.statusText).font(.system(size: 11.5)).foregroundStyle(.secondary)
-            Spacer()
+            Spacer(minLength: 4)
+            if !model.busy && !model.selection.isEmpty {
+                Text("已选 \(model.selection.count) 项")
+                    .font(.system(size: 11.5, weight: .medium)).monospacedDigit()
+                    .fixedSize().padding(.horizontal, 8).padding(.vertical, 2)
+                    .background(.quaternary, in: Capsule())
+            }
             // Say WHY this archive cannot be edited, rather than showing greyed-out
             // buttons with no explanation (RAR being the common case).
             if let hint = model.modifyHint {
@@ -649,9 +722,8 @@ struct StatusBar: View {
                 Label("未找到 7z 引擎", systemImage: "exclamationmark.triangle.fill")
                     .font(.system(size: 11.5)).foregroundStyle(.orange)
             }
-            Image(systemName: "leaf.fill").font(.system(size: 11)).foregroundStyle(.green)
         }
-        .padding(.horizontal, 12).padding(.vertical, 5)
+        .padding(.horizontal, 12).frame(minHeight: 30)
         .background(Color(nsColor: .windowBackgroundColor))   // flat, not .bar: the material layers
         // a noise dither over it, which reads as a skewed texture in the header band
     }
@@ -818,40 +890,62 @@ private struct TaskCancellationButtons: View {
 
 private struct ProgressSheet: View {
     @EnvironmentObject private var model: AppModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        let title = model.finishing ?? model.currentOp.map { "正在\($0)…" } ?? "正在处理…"
         VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 9) {
-                ProgressView().controlSize(.small)
-                Text(model.finishing ?? model.currentOp.map { "正在\($0)…" } ?? "正在处理…")
-                    .lineLimit(2).truncationMode(.middle)
+            HStack(spacing: 10) {
+                Image(systemName: model.estimate == nil ? "archivebox" : "tray.and.arrow.down")
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 30, height: 30)
+                    .background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+                    .accessibilityHidden(true)
+                Text(title)
                     .font(.system(size: 13, weight: .semibold))
+                    .lineLimit(2, reservesSpace: true).truncationMode(.middle)
+                    .help(title)
+                Spacer(minLength: 0)
+                if let value = model.progress {
+                    TaskPercent(value: value).font(.system(size: 13, weight: .semibold))
+                }
             }
-            if let p = model.progress {
-                ProgressView(value: p).progressViewStyle(.linear).frame(width: 340)
-                HStack(spacing: 8) {
-                    Text("\(Int((p * 100).rounded()))%").monospacedDigit()
-                    if let d = model.progressDetail, !d.isEmpty {
-                        Text(d).foregroundStyle(.secondary)
-                            .lineLimit(1).truncationMode(.middle)
+            VStack(alignment: .leading, spacing: 8) {
+                Group {
+                    if let value = model.progress {
+                        TaskMeter(value: value)
+                    } else {
+                        ProgressView().progressViewStyle(.linear)
                     }
                 }
-                .font(.system(size: 11.5))
-                .frame(width: 340, alignment: .leading)
-            } else {
-                ProgressView().progressViewStyle(.linear).frame(width: 340)
-                if model.finishing == nil {
-                    Text("正在准备…").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                .frame(height: 8)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: model.progress != nil)
+                HStack(spacing: 8) {
+                    if let detail = model.progressDetail, !detail.isEmpty {
+                        Text(detail).lineLimit(1).truncationMode(.middle).help(detail)
+                    } else if model.finishing == nil && model.progress == nil {
+                        Text("正在准备…")
+                    }
+                    Spacer(minLength: 0)
+                    if let estimate = model.estimate, model.progress != nil {
+                        RemainingTime(estimate: estimate).fixedSize()
+                    }
                 }
+                .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                .frame(height: 18)
             }
-            if let estimate = model.estimate, model.progress != nil {
-                RemainingTime(estimate: estimate)
-            }
-            HStack {
-                Spacer()
+            Divider()
+            HStack(spacing: 8) {
+                if model.queuedCount == 0 {
+                    Text(model.finishing == nil ? "完成后自动关闭" : "请稍候")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
                 TaskCancellationButtons()
             }
+            .frame(height: 26)
         }
+        .frame(width: 340)
         .padding(22)
         .frame(width: 384)
         .interactiveDismissDisabled()

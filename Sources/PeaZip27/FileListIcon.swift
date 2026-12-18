@@ -19,7 +19,18 @@ enum FileListIconStore {
            let type = UTType(filenameExtension: ext), !type.isDynamic {
             return type
         }
-        return FileItem.archiveExtensions.contains(ext) ? .zip : .data
+        // Launch Services may only offer a dynamic type before an app has
+        // registered the extension. Keep standard document families distinct.
+        switch ext {
+        case "pdf": return .pdf
+        case "jpg", "jpeg": return .jpeg
+        case "png": return .png
+        case "txt": return .plainText
+        case "docx": return UTType(importedAs: "org.openxmlformats.wordprocessingml.document", conformingTo: .data)
+        case "xlsx": return UTType(importedAs: "org.openxmlformats.spreadsheetml.sheet", conformingTo: .data)
+        case "pptx": return UTType(importedAs: "org.openxmlformats.presentationml.presentation", conformingTo: .data)
+        default: return FileItem.archiveExtensions.contains(ext) ? .zip : .data
+        }
     }
 
     // Two files sharing a suffix can have entirely different Finder artwork.
