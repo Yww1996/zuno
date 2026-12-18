@@ -45,17 +45,19 @@ final class ExtractionWorkflowTests: XCTestCase {
     func testPasswordRetryZIPAndHidden7z() throws {
         for name in ["保密.zip", "隐藏.7z"] {
             let archive = try make(name, encrypted: true)
-            var prompts = [Bool](), lines = [String]()
+            var prompts = [Bool](), lines = [String](), updates = [Int]()
             let result = ArchivePassword.$prompt.withValue({ url, retry in
                 XCTAssertEqual(url, archive)
                 prompts.append(retry)
                 if prompts.count > 2 { return nil }
                 return retry ? (url.pathExtension == "7z" ? "样本 " : "") + self.password : "wrong"
             }) {
-                ArchiveEngine.extractForUser(archive, root: out, folder: name, onLine: { lines.append($0) })
+                ArchiveEngine.extractForUser(archive, root: out, folder: name, onLine: { lines.append($0) }, onProgress: { pct, _ in updates.append(pct) })
             }
             XCTAssertTrue(result.ok, result.output)
             XCTAssertEqual(prompts, [false, true])
+            XCTAssertEqual(updates.filter { $0 == 100 }.count, 1)
+            XCTAssertEqual(updates.last, 100)
             XCTAssertFalse((lines.joined() + result.output).contains(password))
             XCTAssertEqual(try Data(contentsOf: out.appendingPathComponent(name + "/数据.txt")), payload)
             XCTAssertNil(ArchivePassword.input(for: archive))

@@ -86,6 +86,11 @@ enum ArchiveEngine {
         p.standardError = pipe
 
         var collected = ""
+        var extraction = arguments.first == "x" ? onProgress.map(ExtractionStream.init(report:)) : nil
+        func logExtraction(_ line: String) {
+            collected += line + "\n"
+            onLine?(line)
+        }
         var carry = Data()
         var lineCarry = ""   // unfinished text line across reads
         func consume(_ d: Data) {
@@ -107,6 +112,10 @@ enum ArchiveEngine {
                 carry = Data()
             }
             guard let s = text else { return }   // still incomplete: wait for the rest
+            if extraction != nil {
+                extraction?.consume(s, log: logExtraction)
+                return
+            }
             collected += s
             if let (pct, detail) = progressInChunk(s) { onProgress?(pct, detail) }
             // A read boundary is NOT a line boundary: "- photos/ima" then "ge.png\n" arrive
@@ -169,6 +178,7 @@ enum ArchiveEngine {
         p.waitUntilExit()
         job?.didExit()
         if job?.cancelled == true { return Result(output: "已取消", status: -1) }
+        extraction?.consume("\n", log: logExtraction)
         if !lineCarry.isEmpty { onLine?(lineCarry) }
         if !carry.isEmpty {
             // a few trailing bytes that never completed a character
@@ -179,19 +189,12 @@ enum ArchiveEngine {
         return Result(output: out, status: p.terminationStatus)
     }
 
-    /// Byte-weighted progress, derived from 7-Zip's per-file lines.
-    ///
-    /// 7-Zip suppresses its own percentage when stdout is a pipe rather than a terminal — a
-    /// 400 MB extraction still reported a bare "0%", so -bsp1 is useless here. With -bb1 it
-    /// does name every file as it goes, and the uncompressed sizes are already parsed out of
-    /// the archive, so the percentage is computed locally.
-    ///
-    /// Known limit: an archive holding ONE huge file therefore moves in one step, since
-    /// there is no per-file feedback inside it. Everything else scales by real bytes.
+    /// Legacy tar emits only filenames. A new filename confirms the previous
+    /// entry has finished, not that the new one has already been written.
     private static func progressTracker(entries: [Entry], selecting: [String]?,
                                         onProgress: ((Int, String?) -> Void)?) -> (String) -> Void {
         let files: [Entry]
-        if let sels = selecting {
+        if let sels = selecting, !sels.isEmpty {
             files = entries.filter { e in
                 !e.isDirectory && sels.contains { e.path == $0 || e.path.hasPrefix($0 + "/") }
             }
@@ -205,13 +208,15 @@ enum ArchiveEngine {
         for e in files { sizes[e.path, default: []].append(e.size) }
         let total = sizes.values.flatMap { $0 }.reduce(Int64(0), +)
         var done: Int64 = 0
+        var priorSize: Int64 = 0
         var lastPct = -1
         return { line in
             guard total > 0, let name = processedName(line),
                   var queue = sizes[name], !queue.isEmpty else { return }
             let sz = queue.removeFirst()      // consume one size per processed occurrence
             sizes[name] = queue
-            done += sz
+            done += priorSize
+            priorSize = sz
             let pct = min(99, Int((Double(done) / Double(total) * 100).rounded()))
             guard pct != lastPct else { return }
             lastPct = pct
@@ -332,10 +337,10 @@ enum ArchiveEngine {
         }
         guard let z = sevenZip else { return Result(output: "找不到 7z 引擎", status: -1) }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        // -bb1, not -bsp1: the engine's own percentage never survives a pipe.
-        let track = progressTracker(entries: entries(in: archive), selecting: nil, onProgress: onProgress)
-        let res = run(z, ["x", archive.path, "-o\(dir.path)", "-y", "-bb1"], input: ArchivePassword.input(for: archive),
-                      onLine: { l in onLine?(l); track(l) }, onProgress: nil)
+        var args = ["x", archive.path, "-o\(dir.path)", "-y", "-bb1"]
+        if onProgress != nil { args.append("-bsp1") }
+        let res = run(z, args, input: ArchivePassword.input(for: archive),
+                      onLine: onLine, onProgress: onProgress)
         if res.ok { renameLegacyOutput(in: dir, archive: archive) }
         return res
     }
@@ -496,11 +501,12 @@ enum ArchiveEngine {
         // Without it 7-Zip reads such a name as a second -o and aborts with
         // "Multiple instances for switch", i.e. any file whose name starts with "-"
         // becomes impossible to extract.
+        if onProgress != nil { args.append("-bsp1") }
         if !paths.isEmpty { args.append("--") }
         let operands = engineOperands(paths, in: archive)
         args.append(contentsOf: operands)
-        let track = progressTracker(entries: entries(in: archive), selecting: paths, onProgress: onProgress)
-        let res = run(z, args, input: ArchivePassword.input(for: archive), onLine: { l in onLine?(l); track(l) }, onProgress: nil)
+        let res = run(z, args, input: ArchivePassword.input(for: archive),
+                      onLine: onLine, onProgress: onProgress)
         if res.ok { renameLegacyOutput(in: dir, archive: archive) }
         return res
     }
@@ -540,7 +546,6 @@ enum ArchiveEngine {
             onLine?(line)
             if line.hasPrefix("x ") { track("- " + line.dropFirst(2)) }
         })
-        if result.ok { onProgress?(100, nil) }
         return result
     }
 

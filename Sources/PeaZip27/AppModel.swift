@@ -126,7 +126,24 @@ final class AppModel: ObservableObject {
     @Published private(set) var queuedCount = 0
     @Published private(set) var cancellable = false
     @Published private(set) var dragCount = 0
-    private var pending: [() -> Void] = []
+    private var pending: [(title: String, start: () -> Void)] = []
+    @Published private(set) var estimate: ProgressEstimate?
+    @Published private(set) var finishing: String?
+
+    func cancelWaiting() {
+        queueSummary += pending.map { "已取消 · " + $0.title }
+        pending.removeAll()
+        queuedCount = 0
+    }
+
+    private func finishPhase(_ message: String) {
+        cancellable = false
+        estimate = nil
+        finishing = message
+        progress = nil
+        progressDetail = nil
+        currentOp = message
+    }
     private var activeJob: ArchiveJob?
     private var deliveries = Set<UUID>()
     private var failures: [String] = []
@@ -134,8 +151,7 @@ final class AppModel: ObservableObject {
 
     func cancelCurrent() {
         guard cancellable, let activeJob else { return }
-        cancellable = false
-        currentOp = activeJob.cancel() ? "正在取消…" : "正在保存…"
+        finishPhase(activeJob.cancel() ? "正在取消…" : "正在保存…")
     }
 
     func beginDelivery(_ id: UUID) {
@@ -512,7 +528,7 @@ final class AppModel: ObservableObject {
         let folder = FinderExtractionService.folderName(for: archive) + (selectedOnly ? "-选中项" : "")
         run(title: "解压 \(selectedOnly ? "\(paths.count) 项" : archive.lastPathComponent)",
             note: note,
-            reveal: Prefs.openAfterExtract, cancelSafe: true) { line, progress in
+            reveal: Prefs.openAfterExtract, cancelSafe: true, extracting: true) { line, progress in
             ArchiveEngine.extractForUser(archive, paths: paths, root: root, folder: folder, onLine: line, onProgress: progress)
         }
     }
@@ -532,7 +548,7 @@ final class AppModel: ObservableObject {
         let paths = items.filter { urls.contains($0.url) }.compactMap(\.entryPath)
         guard !paths.isEmpty else { return }
 
-        run(title: "解压 \(paths.count) 项到\(label)") { line, progress in
+        run(title: "解压 \(paths.count) 项到\(label)", cancelSafe: true, extracting: true) { line, progress in
             do {
                 try ArchiveEntryExport.export(archive, paths: paths, to: directory, onProgress: { percent, detail in
                     progress(min(99, percent), detail)
@@ -908,19 +924,26 @@ final class AppModel: ObservableObject {
     func run(title: String,
                      note: String? = nil,
                      reveal: Bool = false,
-                     quiet: Bool = false, cancelSafe: Bool = false,
+                     quiet: Bool = false, cancelSafe: Bool = false, extracting: Bool = false,
                      _ work: @escaping (@escaping (String) -> Void,
                                         @escaping (Int, String?) -> Void) -> ArchiveEngine.Result) {
         if activeJob != nil {
-            pending.append { [weak self] in
+            pending.append((title, { [weak self] in
                 self?.run(title: title, note: note, reveal: reveal, quiet: quiet,
-                          cancelSafe: cancelSafe, work)
-            }
+                          cancelSafe: cancelSafe, extracting: extracting, work)
+            }))
             queuedCount = pending.count
             return
         }
-        let job = ArchiveJob()
+        let job = ArchiveJob { [weak self] committing in
+            DispatchQueue.main.async {
+                guard let self, self.activeJob === committing else { return }
+                self.finishPhase("正在保存…")
+            }
+        }
         activeJob = job
+        finishing = nil
+        estimate = extracting ? ProgressEstimate() : nil
         if !busy { busy = true }
         cancellable = cancelSafe
         logLines = ["▸ \(title)"]
@@ -931,25 +954,32 @@ final class AppModel: ObservableObject {
         progressDetail = nil
         let append: (String) -> Void = { [weak self] line in
             DispatchQueue.main.async {
-                guard let self, self.activeJob === job else { return }
+                guard let self, self.activeJob === job, !job.cancelled else { return }
                 if self.logLines.count >= 2000 { self.logLines.removeFirst(500) }
                 self.logLines.append(line)
             }
         }
         let report: (Int, String?) -> Void = { [weak self] pct, detail in
             DispatchQueue.main.async {
-                guard let self, self.activeJob === job, !job.cancelled else { return }
+                guard let self, self.activeJob === job, !job.cancelled, self.finishing == nil else { return }
+                if extracting, let previous = self.progress, Double(pct) / 100 < previous { return }
+                if extracting {
+                    self.estimate?.record(min(99, max(0, pct)), at: ProcessInfo.processInfo.systemUptime)
+                }
                 self.setProgress(pct, detail)
             }
         }
         ArchiveJob.queue.async {
-            let r = ArchiveJob.$current.withValue(cancelSafe ? job : nil) {
-                ArchivePassword.interactive { work(append, report) }
+            let r = ArchiveJob.$current.withValue(cancelSafe ? job : nil) { () -> ArchiveEngine.Result in
+                guard !job.cancelled else { return .passwordCancelled }
+                return ArchivePassword.interactive { work(append, report) }
             }
-            let completed = job.beginCommit()
+            let completed = job.beginCommit(notify: false)
             DispatchQueue.main.async {
                 guard self.activeJob === job else { return }
                 self.activeJob = nil
+                self.estimate = nil
+                self.finishing = nil
                 self.cancellable = false
                 self.currentOp = nil
                 self.progress = nil
@@ -977,7 +1007,7 @@ final class AppModel: ObservableObject {
                 if !self.pending.isEmpty {
                     let next = self.pending.removeFirst()
                     self.queuedCount = self.pending.count
-                    next()
+                    next.start()
                     return
                 }
                 if self.queueSummary.count > 1 {
@@ -1091,7 +1121,7 @@ final class AppModel: ObservableObject {
             let folder = toNewFolder || batch ? FinderExtractionService.folderName(for: archive) : nil
             let prefix = batch ? "\(index + 1)/\(archives.count) · " : ""
             run(title: "解压 \(prefix)\(archive.lastPathComponent)", note: note,
-                reveal: Prefs.openAfterExtract && index == archives.count - 1, cancelSafe: true) { line, progress in
+                reveal: Prefs.openAfterExtract && index == archives.count - 1, cancelSafe: true, extracting: true) { line, progress in
                 ArchiveEngine.extractForUser(archive, root: root, folder: folder,
                                              onLine: line, onProgress: progress)
             }

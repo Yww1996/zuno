@@ -17,6 +17,9 @@ final class ArchiveJob: @unchecked Sendable {
     private enum Phase { case working, cancelled, committing }
     private var phase = Phase.working
     private var child: Process?
+    private let onCommit: ((ArchiveJob) -> Void)?
+
+    init(onCommit: ((ArchiveJob) -> Void)? = nil) { self.onCommit = onCommit }
     var cancelled: Bool { lock.withLock { phase == .cancelled } }
 
     @discardableResult
@@ -39,11 +42,13 @@ final class ArchiveJob: @unchecked Sendable {
 
     func didExit() { lock.withLock { child = nil } }
 
-    func beginCommit() -> Bool {
-        lock.withLock {
-            guard phase != .cancelled else { return false }
+    func beginCommit(notify: Bool = true) -> Bool {
+        let first = lock.withLock {
+            guard phase == .working else { return false }
             phase = .committing
             return true
         }
+        if first && notify { onCommit?(self) }
+        return !cancelled
     }
 }

@@ -156,6 +156,7 @@ enum ArchiveEntryExport {
                        onProgress: ((Int, String?) -> Void)? = nil,
                        didExport: (URL) -> Void) throws {
         try withExtractedEntries(archive, paths: paths, onProgress: onProgress) { sources in
+            guard ArchiveJob.current?.beginCommit() != false else { throw CancellationError() }
             for source in sources {
                 let fm = FileManager.default
                 let values = try source.resourceValues(forKeys: [.isDirectoryKey])

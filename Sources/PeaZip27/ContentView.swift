@@ -629,6 +629,7 @@ struct StatusBar: View {
                 Text("\(Int((p * 100).rounded()))%")
                     .font(.system(size: 11.5)).monospacedDigit()
                     .foregroundStyle(.secondary)
+                if let estimate = model.estimate { RemainingTime(estimate: estimate) }
                 if let d = model.progressDetail, !d.isEmpty {
                     Text(d).font(.system(size: 11.5)).foregroundStyle(.secondary)
                         .lineLimit(1).truncationMode(.middle)
@@ -696,7 +697,7 @@ struct OperationLogSheet: View {
             Divider()
             HStack {
                 Spacer()
-                if model.cancellable { Button("取消当前任务") { model.cancelCurrent() } }
+                TaskCancellationButtons()
                 Button(model.busy ? "运行中…" : "关闭") { model.opSheet = nil }
                     .keyboardShortcut(.defaultAction)
                     .disabled(model.busy)
@@ -789,6 +790,32 @@ private struct ProgressPopup: View {
     }
 }
 
+private struct RemainingTime: View {
+    let estimate: ProgressEstimate
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            Text(estimate.label(at: ProcessInfo.processInfo.systemUptime))
+                .font(.system(size: 11.5)).monospacedDigit().foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
+}
+
+private struct TaskCancellationButtons: View {
+    @EnvironmentObject private var model: AppModel
+    var body: some View {
+        if model.queuedCount > 0 {
+            Button("取消等待中的 \(model.queuedCount) 项") { model.cancelWaiting() }
+                .help("继续当前任务，取消所有尚未开始的任务")
+        }
+        if model.cancellable {
+            Button("取消当前任务") { model.cancelCurrent() }
+                .keyboardShortcut(.cancelAction)
+                .help("取消当前任务，等待中的任务仍会继续")
+        }
+    }
+}
+
 private struct ProgressSheet: View {
     @EnvironmentObject private var model: AppModel
 
@@ -796,7 +823,8 @@ private struct ProgressSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 9) {
                 ProgressView().controlSize(.small)
-                Text(model.currentOp.map { "正在\($0)…" } ?? "正在处理…")
+                Text(model.finishing ?? model.currentOp.map { "正在\($0)…" } ?? "正在处理…")
+                    .lineLimit(2).truncationMode(.middle)
                     .font(.system(size: 13, weight: .semibold))
             }
             if let p = model.progress {
@@ -812,16 +840,20 @@ private struct ProgressSheet: View {
                 .frame(width: 340, alignment: .leading)
             } else {
                 ProgressView().progressViewStyle(.linear).frame(width: 340)
-                Text("正在准备…").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                if model.finishing == nil {
+                    Text("正在准备…").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                }
+            }
+            if let estimate = model.estimate, model.progress != nil {
+                RemainingTime(estimate: estimate)
             }
             HStack {
-                Text(model.queuedCount > 0 ? "另有 \(model.queuedCount) 项等待处理" : "完成后自动关闭。")
-                    .font(.system(size: 11)).foregroundStyle(.tertiary).monospacedDigit()
                 Spacer()
-                if model.cancellable { Button("取消当前任务") { model.cancelCurrent() } }
+                TaskCancellationButtons()
             }
         }
         .padding(22)
         .frame(width: 384)
+        .interactiveDismissDisabled()
     }
 }

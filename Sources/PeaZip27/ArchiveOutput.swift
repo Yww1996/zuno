@@ -79,6 +79,7 @@ extension ArchiveEngine {
                 }
                 result.savedURL = root
             }
+            onProgress?(100, nil)
             return result
         }
     }

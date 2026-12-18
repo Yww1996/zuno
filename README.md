@@ -10,7 +10,7 @@ macOS 原生归档工具 · 原 peazip-macos 项目的延续
 
 ![macOS 15+](https://img.shields.io/badge/macOS-15%2B-1B2534?style=flat-square)
 ![Swift 6](https://img.shields.io/badge/Swift-6.4-2C7BEA?style=flat-square)
-![version 0.58](https://img.shields.io/badge/version-0.58-0B4FC0?style=flat-square)
+![version 0.59](https://img.shields.io/badge/version-0.59-0B4FC0?style=flat-square)
 ![license MIT](https://img.shields.io/badge/license-MIT-4C8C4A?style=flat-square)
 
 </div>
@@ -52,7 +52,8 @@ macOS 原生归档工具 · 原 peazip-macos 项目的延续
 | **排除规则** | macOS 垃圾文件、隐藏文件（默认开）、Windows 冗余文件、自定义通配符 |
 | **密码解压** | 加密包按需弹出密码框。浏览期间仅在内存中复用当前包的密码，退出该包即清除。批量解压时取消密码输入仅跳过当前包 |
 | **批量及智能解压** | 多选压缩包时分别创建文件夹。整包解压到新文件夹时，若唯一的顶层目录与目标同名则只保留一层。右键“解压到…”可指定目录 |
-| **任务管理** | 主窗口任务依次执行，显示等待数量。新建压缩包、主窗口常规解压、转换和完整性测试可在保存前取消。直接编辑原包、拖出、覆写删除和后台解压不支持中断 |
+| **解压进度** | 主窗口显示当前文件和解压进度。采样充分后显示当前任务的预计剩余时间，保存时单独提示 |
+| **任务管理** | 主窗口任务依次执行，可单独取消当前任务或清空等待队列。新建压缩包、主窗口常规解压、转换和完整性测试可在保存前取消。直接编辑原包、拖出、覆写删除和后台解压不支持中断 |
 | **同名保护** | 新建压缩包、转换和主窗口解压自动编号。解压到当前目录时，同名顶层文件夹也会单独编号 |
 | **引擎自更新** | 对照 PeaZip 官方发布项的 SHA-256 校验镜像，在副本中测试引擎并验证签名，成功后再切换 |
 | **应用自动更新** | 从本仓库 GitHub Releases 获取新版，通过 Sparkle 校验签名、下载并安装；设置 → 通用可关闭自动检查，Zuno 菜单可手动检查 |
@@ -160,7 +161,7 @@ $APP --engine-check          # 检查引擎更新（不下载）
 
 <div align="center">
 
-**当前版本 `0.58`**
+**当前版本 `0.59`**
 
 </div>
 
