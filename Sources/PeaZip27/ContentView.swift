@@ -202,7 +202,8 @@ struct ContentView: View {
     }
 
     private var fileList: some View {
-        Table(displayed, selection: $model.selection, sortOrder: $sortOrder) {
+        let rows = displayed
+        return Table(rows, selection: $model.selection, sortOrder: $sortOrder) {
             TableColumn("名称", value: \.name) { item in
                 HStack(spacing: 7) {
                     FileListIcon(item: item)
@@ -210,7 +211,7 @@ struct ContentView: View {
                 }
                 .frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
                 .overlay {
-                    FileRowDragSurface(item: item, visibleItems: displayed, model: model)
+                    FileRowDragSurface(item: item, visibleItems: rows, model: model)
                 }
                 .help(item.fromArchive ? "拖到桌面或访达即可解压；双击进入或打开" : "拖到访达即可拷贝")
             }

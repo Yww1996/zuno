@@ -70,6 +70,7 @@ enum ArchiveEngine {
     /// and progress appears to never arrive — the percent is parsed from the \r fragments.
     @discardableResult
     static func run(_ tool: URL, _ arguments: [String], input: String? = nil,
+                    listingParser: ArchiveListing? = nil,
                     onLine: ((String) -> Void)? = nil,
                     onProgress: ((Int, String?) -> Void)? = nil) -> Result {
         let p = Process()
@@ -157,7 +158,13 @@ enum ArchiveEngine {
         while true {
             let data = pipe.fileHandleForReading.availableData
             if data.isEmpty { break }
-            consume(data)
+            if let listingParser {
+                listingParser.consume(data)
+                // Keep prompt/error diagnostics bounded even for million-entry listings.
+                if carry.count < 65536 { carry.append(data.prefix(65536 - carry.count)) }
+            } else {
+                consume(data)
+            }
         }
         p.waitUntilExit()
         job?.didExit()
@@ -437,57 +444,38 @@ enum ArchiveEngine {
     }
 
     static func entries(in archive: URL, listingResult: Result? = nil) -> [Entry] {
-        let fmt = DateFormatter()
-        fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        fmt.locale = Locale(identifier: "en_US_POSIX")
-
-        var out: [Entry] = []
-        for block in (listingResult ?? listing(archive)).output
-            .components(separatedBy: "\n\n") {
-            var dict: [String: String] = [:]
-            for line in block.split(separator: "\n") {
-                guard let eq = line.firstIndex(of: "=") else { continue }
-                let k = line[..<eq].trimmingCharacters(in: .whitespaces)
-                let value = line[line.index(after: eq)...]
-                // Remove only 7-Zip's separator space for paths. Trimming the
-                // filename itself changes the operand used for selected extraction.
-                dict[k] = k == "Path"
-                    ? String(value.first == " " ? value.dropFirst() : value)
-                    : value.trimmingCharacters(in: .whitespaces)
-            }
-            guard let path = dict["Path"], !path.isEmpty else { continue }
-            if dict["Type"] != nil { continue }                  // archive summary block
-            if path == archive.path { continue }
-            let attrs = dict["Attributes"] ?? ""
-            let isDir = dict["Folder"] == "+" || attrs.hasPrefix("D")
-            // 7z writes "2026-09-16 12:17:56.5280097" — fractional seconds included, and
-            // the fraction is absent on some builds — so take the fixed-width prefix
-            // rather than a pattern that only matches one of the two.
-            let stamp = dict["Modified"].map { String($0.prefix(19)) }
-            out.append(Entry(path: path,
-                             isDirectory: isDir,
-                             size: Int64(dict["Size"] ?? "0") ?? 0,
-                             packed: Int64(dict["Packed Size"] ?? "0") ?? 0,
-                             modified: stamp.flatMap { fmt.date(from: $0) }))
+        if let listingResult {
+            let parser = ArchiveListing(archive)
+            parser.consume(Data(listingResult.output.utf8))
+            return restoreNames(parser.finish(), in: archive)
         }
+        return readListing(archive).entries
+    }
+
+    static func readListing(_ archive: URL) -> (result: Result, entries: [Entry]) {
+        guard let z = sevenZip else { return (Result(output: "找不到 7z 引擎", status: -1), []) }
+        let parser = ArchiveListing(archive)
+        let result = run(z, ["l", "-slt", archive.path], input: ArchivePassword.input(for: archive),
+                         listingParser: parser)
+        return (result, restoreNames(parser.finish(), in: archive))
+    }
+
+    private static func restoreNames(_ entries: [Entry], in archive: URL) -> [Entry] {
+        var out = entries
         // Chinese Windows zips store GBK names without the UTF-8 flag, so 7-Zip shows mojibake.
-        // Restore them for display AND remember what 7-Zip itself calls each entry: every
-        // operation must hand 7-Zip its own (broken) spelling — it matches names exactly.
+        // engineOperands resolves raw names on demand. Never retain a global map per ZIP.
         if archive.pathExtension.lowercased() == "zip",
            let corrected = LegacyZipNames.correctedNames(in: archive),
            corrected.count == out.count {
-            var map: [String: String] = [:]
             var fixed: [Entry] = []
             fixed.reserveCapacity(out.count)
             for i in out.indices {
                 let e = out[i]
-                map[corrected[i]] = e.path          // Entry.path is a let: rebuild, not mutate
                 fixed.append(Entry(path: corrected[i], isDirectory: e.isDirectory,
                                    size: e.size, packed: e.packed, modified: e.modified))
             }
             out = fixed
-            LegacyNameMap.store(map, for: archive)
-            appLog.notice("legacy zip names restored: \(map.count, privacy: .public)")
+            appLog.notice("legacy zip names restored: \(fixed.count, privacy: .public)")
         }
         appLog.notice("archive list \(archive.lastPathComponent, privacy: .public): \(out.count, privacy: .public) 条")
         return out
@@ -663,25 +651,5 @@ enum ArchiveEngine {
             guard unlink(url.path) == 0 else { return failed(String(cString: strerror(errno))) }
             return Result(output: "已覆写并删除：\(url.lastPathComponent)", status: 0)
         } catch { return failed(error.localizedDescription) }
-    }
-}
-
-
-/// Display name → the name 7-Zip printed, per archive. Filled in by `entries(in:)` after a
-/// GBK legacy zip has had its filenames recovered; empty for everything else, so the lookup
-/// is a no-op on normal archives.
-enum LegacyNameMap {
-    private static let lock = NSLock()
-    private static var maps: [String: [String: String]] = [:]
-
-    static func store(_ map: [String: String], for archive: URL) {
-        lock.lock(); maps[archive.path] = map; lock.unlock()
-    }
-
-    /// Translate a recovered (displayed) name back to the operand 7-Zip understands.
-    /// Anything unmapped passes through untouched.
-    static func engineName(_ displayPath: String, in archive: URL) -> String {
-        lock.lock(); let m = maps[archive.path]; lock.unlock()
-        return m?[displayPath] ?? displayPath
     }
 }

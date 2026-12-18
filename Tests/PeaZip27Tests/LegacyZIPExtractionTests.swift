@@ -11,7 +11,7 @@ final class LegacyZIPExtractionTests: XCTestCase {
 
     // Synthetic stored ZIP, avoiding any dependence on external Python or a real
     // customer's documents. Every file contains "hello" with its known CRC-32.
-    private func zip(_ entries: [(String, Bool)], unflaggedUTF8: Bool = false) throws -> URL {
+    private func zip(_ entries: [(String, Bool)], unflaggedUTF8: Bool = false, date: UInt16 = 0) throws -> URL {
         var local = Data(), central = Data()
         let gb = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
             CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
@@ -22,11 +22,11 @@ final class LegacyZIPExtractionTests: XCTestCase {
             let crc: UInt32 = directory ? 0 : 0x3610a686
             let offset = UInt32(local.count), flags: UInt16 = utf8 && !unflaggedUTF8 ? 0x800 : 0
             local.le(UInt32(0x04034b50)); local.le(UInt16(20)); local.le(flags)
-            for _ in 0..<3 { local.le(UInt16(0)) }
+            local.le(UInt32(0)); local.le(date)
             local.le(crc); local.le(UInt32(payload.count)); local.le(UInt32(payload.count))
             local.le(UInt16(bytes.count)); local.le(UInt16(0)); local.append(bytes); local.append(payload)
             central.le(UInt32(0x02014b50)); central.le(UInt16(20)); central.le(UInt16(20)); central.le(flags)
-            for _ in 0..<3 { central.le(UInt16(0)) }
+            central.le(UInt32(0)); central.le(date)
             central.le(crc); central.le(UInt32(payload.count)); central.le(UInt32(payload.count))
             central.le(UInt16(bytes.count))
             for _ in 0..<4 { central.le(UInt16(0)) }
@@ -40,6 +40,74 @@ final class LegacyZIPExtractionTests: XCTestCase {
         let archive = root.appendingPathComponent("test.zip")
         try local.write(to: archive)
         return archive
+    }
+
+    @MainActor func testLargeZIPNavigationAfterReplacement() async throws {
+        let names = (0..<1200).map { ("资料/文件\($0).txt", true) }
+        let archive = try zip(names, date: 0x5a21)
+        XCTAssertEqual(ZipDirectory.read(archive)?.count, names.count)
+        let model = AppModel()
+        func drain() async {
+            await withCheckedContinuation { continuation in
+                ArchiveJob.queue.async { DispatchQueue.main.async { continuation.resume() } }
+            }
+        }
+        model.enterArchive(archive)
+        await drain()
+        XCTAssertEqual(model.items.map(\.name), ["资料"])
+        XCTAssertEqual(model.items.first?.size, 6000)
+        model.goToArchivePath("资料")
+        await drain()
+        XCTAssertEqual(model.items.count, names.count)
+        _ = try zip([("替换.txt", true)], date: 0x5a21)
+        model.goToArchivePath("")
+        await drain()
+        XCTAssertEqual(model.items.map(\.name), ["替换.txt"])
+        model.openArchive = nil
+    }
+
+    func testDirectoryMatchesEngineAndRejectsStaleSnapshot() throws {
+        let path = "资料/ 测试 = 1.txt"
+        let url = try zip([("资料/", true), (path, true)], date: 0x5a21)
+        let direct = try XCTUnwrap(ZipDirectory.read(url, minimumCount: 1))
+        let standard = ArchiveEngine.entries(in: url)
+        XCTAssertEqual(direct.map(\.path), standard.map(\.path))
+        XCTAssertEqual(direct.map(\.size), standard.map(\.size))
+        XCTAssertEqual(direct.map(\.packed), standard.map(\.packed))
+        XCTAssertEqual(direct.map(\.modified), standard.map(\.modified))
+        XCTAssertEqual(direct.map(\.isDirectory), [true, false])
+        let stamp = ArchiveSnapshot.Stamp(url)
+        XCTAssertNotNil(ArchiveSnapshot(direct, stamp: stamp, archive: url))
+        _ = try zip([("旧编码.txt", false)], date: 0x5a21)
+        XCTAssertNil(ArchiveSnapshot(direct, stamp: stamp, archive: url))
+        XCTAssertNil(ZipDirectory.read(url, minimumCount: 1))
+    }
+
+    func testDirectListingDeclinesEncryptedAndMalformedRecords() throws {
+        let url = try zip([("name.txt", true)], date: 0x5a21)
+        var bytes = try Data(contentsOf: url)
+        let record = try XCTUnwrap(bytes.range(of: Data([0x50, 0x4b, 1, 2]))).lowerBound
+        for index in [8, 28, 30, 34, 42] {
+            var bad = bytes
+            bad[record + index] = 255
+            try bad.write(to: url)
+            XCTAssertNil(ZipDirectory.read(url, minimumCount: 1))
+        }
+        bytes.removeLast()
+        try bytes.write(to: url)
+        XCTAssertNil(ZipDirectory.read(url, minimumCount: 1))
+    }
+
+    func testStreamingListingAcrossEveryByteBoundary() throws {
+        let parser = ArchiveListing(root)
+        let text = "Path = archive\r\nType = 7z\r\n\r\nPath =  资料 = 1.txt \r\nSize = 42\r\nPacked Size = 12\r\nModified = 2026-12-18 12:34:56.000\r\n\r\nPath = sub\nAttributes = D"
+        for byte in text.utf8 { parser.consume(Data([byte])) }
+        let rows = parser.finish()
+        XCTAssertEqual(rows.map(\.path), [" 资料 = 1.txt ", "sub"])
+        XCTAssertEqual(rows.map(\.size), [42, 0])
+        XCTAssertEqual(rows.map(\.packed), [12, 0])
+        XCTAssertEqual(rows.map(\.isDirectory), [false, true])
+        XCTAssertNotNil(rows.first?.modified)
     }
 
     func testGBKLongNameIsDecodedBeforeWriting() throws {

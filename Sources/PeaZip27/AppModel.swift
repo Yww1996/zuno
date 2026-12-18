@@ -231,8 +231,12 @@ final class AppModel: ObservableObject {
     // list shows its entries, like Bandizip / PeaZip's own browser.
 
     @Published var openArchive: URL? {
-        didSet { ArchivePassword.browsing(openArchive) }
+        didSet {
+            snapshot = nil
+            ArchivePassword.browsing(openArchive)
+        }
     }
+    private var snapshot: ArchiveSnapshot?
     @Published var archivePath: String = ""
 
     var isBrowsingArchive: Bool { openArchive != nil }
@@ -264,15 +268,28 @@ final class AppModel: ObservableObject {
         appLog.notice("archive enter path \(path.isEmpty ? "(根目录)" : path, privacy: .public)")
         archivePath = path
         selection.removeAll()
-        loadArchiveEntries()
+        loadArchiveEntries(navigating: true)
     }
 
-    func loadArchiveEntries() {
+    func loadArchiveEntries(navigating: Bool = false) {
+        if !navigating { snapshot = nil }
+        let cached = snapshot
         listGeneration &+= 1
         let generation = listGeneration
         guard let archive = openArchive else { return }
         let inner = archivePath
         ArchiveJob.queue.async { [weak self] in
+            let stamp = ArchiveSnapshot.Stamp(archive)
+            if let cached, cached.stamp == stamp {
+                let rows = AppModel.children(of: cached.entries, archive: archive, under: inner)
+                DispatchQueue.main.async {
+                    guard let self, self.listGeneration == generation,
+                          self.openArchive == archive, self.archivePath == inner else { return }
+                    self.items = rows
+                }
+                return
+            }
+            var entries: [ArchiveEngine.Entry] = []
             let listing = ArchivePassword.$prompt.withValue({ [weak self] url, retry in
                 let valid = DispatchQueue.main.sync {
                     self?.listGeneration == generation && self?.openArchive == archive
@@ -280,7 +297,15 @@ final class AppModel: ObservableObject {
                 guard valid else { return nil }
                 return ArchivePassword.ask(url, retry: retry)
             }) {
-                ArchivePassword.read(archive) { ArchiveEngine.listing(archive) }
+                ArchivePassword.read(archive) {
+                    if let direct = ZipDirectory.read(archive) {
+                        entries = direct
+                        return ArchiveEngine.Result(output: "", status: 0)
+                    }
+                    let attempt = ArchiveEngine.readListing(archive)
+                    entries = attempt.entries
+                    return attempt.result
+                }
             }
             if listing.cancelledPassword {
                 DispatchQueue.main.async {
@@ -290,7 +315,7 @@ final class AppModel: ObservableObject {
                 }
                 return
             }
-            let entries = ArchiveEngine.entries(in: archive, listingResult: listing)
+            let fresh = listing.ok ? ArchiveSnapshot(entries, stamp: stamp, archive: archive) : nil
             let items = AppModel.children(of: entries, archive: archive, under: inner)
             // A protected file (inside another app's container — WeChat, QQ) is not an error
             // as far as 7-Zip is concerned: it just reports nothing. An empty listing for a
@@ -328,6 +353,7 @@ final class AppModel: ObservableObject {
                         detail: "\(archive.lastPathComponent) 位于受系统保护的位置（微信 / QQ 等应用的文件夹），Zuno 没有读取权限。\n\n打开「系统设置 → 隐私与安全性 → 完全磁盘访问权限」，点 + 添加 Zuno 并打开开关，之后重新打开这个压缩包。")
                     appLog.notice("读取被系统拦截，已提示用户授权完全磁盘访问")
                 }
+                self.snapshot = fresh
                 self.items = items
             }
         }
@@ -346,14 +372,14 @@ final class AppModel: ObservableObject {
 
         func item(_ name: String, _ inner: String, _ isDir: Bool,
                   _ size: Int64, _ modified: Date?, _ packed: Int64?) -> FileItem {
-            FileItem(url: archive.appendingPathComponent(inner), name: name,
+            FileItem(url: archive.appendingPathComponent(inner, isDirectory: false), name: name,
                      isDirectory: isDir, size: size, modified: modified ?? .distantPast,
                      entryPath: inner, packedSize: packed)
         }
 
         for e in entries {
             guard e.path.hasPrefix(prefix) else { continue }
-            let rest = String(e.path.dropFirst(prefix.count))
+            let rest = parent.isEmpty ? e.path : String(e.path.dropFirst(prefix.count))
             guard !rest.isEmpty else { continue }
             if let slash = rest.firstIndex(of: "/") {
                 let dir = String(rest[..<slash])

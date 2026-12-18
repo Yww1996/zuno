@@ -70,9 +70,15 @@ final class ExtractionWorkflowTests: XCTestCase {
             prompts += 1
             return prompts == 1 ? "样本 " + self.password : nil
         }) {
-            let listing = ArchivePassword.read(archive) { ArchiveEngine.listing(archive) }
+            var streamed: [ArchiveEngine.Entry] = []
+            let listing = ArchivePassword.read(archive) {
+                let attempt = ArchiveEngine.readListing(archive)
+                streamed = attempt.entries
+                return attempt.result
+            }
+            XCTAssertEqual(streamed.map(\.path), ["数据.txt"])
             XCTAssertTrue(listing.ok, listing.output)
-            XCTAssertEqual(ArchiveEngine.entries(in: archive, listingResult: listing).map(\.path), ["数据.txt"])
+            XCTAssertEqual(ArchiveEngine.entries(in: archive, listingResult: ArchiveEngine.listing(archive)).map(\.path), ["数据.txt"])
             try ArchiveEntryExport.withExtractedEntry(archive, path: "数据.txt") { url in
                 XCTAssertEqual(try Data(contentsOf: url), payload)
             }
