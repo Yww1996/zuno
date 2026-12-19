@@ -1068,7 +1068,8 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func commitAdd(format: ArchiveEngine.Format, name: String, destination: URL?) {
+    func commitAdd(format: ArchiveEngine.Format, name: String, destination: URL?,
+                   encryption: ArchiveEncryption? = nil) {
         let sources = selectedItems.isEmpty ? [currentURL] : selectedItems.map(\.url)
         var fileName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         if fileName.isEmpty { fileName = "archive" }
@@ -1082,7 +1083,7 @@ final class AppModel: ObservableObject {
         run(title: "添加 \(sources.count) 个项目 → \(archive.lastPathComponent)", cancelSafe: true) { line, progress in
             ArchiveEngine.add(sources: sources, to: archive, format: format,
                               level: Prefs.compressionLevel,
-                              exclusions: Prefs.exclusionPatterns,
+                              exclusions: Prefs.exclusionPatterns, encryption: encryption,
                               onLine: line, onProgress: progress)
         }
     }

@@ -786,6 +786,24 @@ struct AddArchiveSheet: View {
     @EnvironmentObject private var model: AppModel
     @State private var destination: URL?
     @State private var format: ArchiveEngine.Format = .zip
+    @State private var encrypted = false
+    @State private var password = ""
+    @State private var confirmation = ""
+    @State private var hideNames = false
+
+    private var encryption: ArchiveEncryption? {
+        encrypted ? ArchiveEncryption(password: password, hideNames: hideNames) : nil
+    }
+
+    private var problem: String? {
+        encryption?.problem(for: format, confirmation: confirmation)
+    }
+
+    private func clearSecrets() {
+        password = ""
+        confirmation = ""
+        hideNames = false
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -794,7 +812,11 @@ struct AddArchiveSheet: View {
                 GridRow {
                     Text("格式").foregroundStyle(.secondary)
                     Picker("", selection: $format) {
-                        ForEach(ArchiveEngine.Format.allCases) { Text($0.title).tag($0) }
+                        ForEach(ArchiveEngine.Format.allCases) { option in
+                            Text(option.title).tag(option)
+                                .disabled((encrypted && !option.supportsEncryption) ||
+                                          (hideNames && option != .sevenZ))
+                        }
                     }.labelsHidden().frame(width: 200)
                 }
                 GridRow {
@@ -821,20 +843,54 @@ struct AddArchiveSheet: View {
                     }
                 }
             }
+            Divider()
+            Toggle("加密压缩（AES-256）", isOn: $encrypted)
+                .disabled(!format.supportsEncryption)
+                .onChange(of: encrypted) { _, enabled in
+                    if !enabled { clearSecrets() }
+                }
+            if encrypted {
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
+                    GridRow {
+                        Text("密码")
+                        SecureField("输入密码", text: $password)
+                    }
+                    GridRow {
+                        Text("确认密码")
+                        SecureField("再次输入密码", text: $confirmation)
+                    }
+                }
+                if format == .sevenZ {
+                    Toggle("隐藏文件名", isOn: $hideNames)
+                }
+                Text(hideNames ? "查看包内文件列表也需要密码。" :
+                     (format == .zip ? "ZIP 的文件名仍可见。需要隐藏文件名时请选择 7z。" : "未隐藏文件名时，无需密码即可查看文件列表。"))
+                    .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                if let problem {
+                    Label(problem, systemImage: "info.circle")
+                        .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else if !format.supportsEncryption {
+                Text("加密压缩请选择 ZIP 或 7z。").font(.system(size: 11.5)).foregroundStyle(.secondary)
+            }
             Text("共 \(model.selectedItems.isEmpty ? 1 : model.selectedItems.count) 个项目")
                 .font(.system(size: 11)).foregroundStyle(.secondary)
             HStack {
                 Spacer()
                 Button("取消") { model.opSheet = nil }
                 Button("创建") {
-                    let f = format
-                    model.commitAdd(format: f, name: model.addArchiveName, destination: destination)
+                    guard problem == nil else { return }
+                    model.commitAdd(format: format, name: model.addArchiveName,
+                                    destination: destination, encryption: encryption)
                 }
+                .disabled(problem != nil)
                 .keyboardShortcut(.defaultAction)
             }
         }
         .padding(18)
         .frame(width: 470)
+        .onDisappear { clearSecrets() }
         .onAppear { if model.addArchiveName.isEmpty { model.addArchiveName = "archive" } }
     }
 }

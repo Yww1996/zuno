@@ -151,3 +151,50 @@ final class ExtractionWorkflowTests: XCTestCase {
         }
     }
 }
+
+extension ExtractionWorkflowTests {
+    func testCreateEncryptedArchives() throws {
+        let z = try XCTUnwrap(ArchiveEngine.sevenZip)
+        let file = root.appendingPathComponent("保密资料.txt")
+        try payload.write(to: file)
+        for (format, hidden) in [(ArchiveEngine.Format.zip, false), (.sevenZ, false), (.sevenZ, true)] {
+            let secret = format == .zip ? password : "中文 " + password
+            let options = ArchiveEncryption(password: secret, hideNames: hidden)
+            let name = (hidden ? "hidden." : "visible.") + format.ext
+            let archive = root.appendingPathComponent(name)
+            var lines = [String]()
+            let result = ArchiveEngine.add(sources: [file], to: archive, format: format,
+                                           encryption: options, onLine: { lines.append($0) })
+            XCTAssertTrue(result.ok, result.output)
+            XCTAssertFalse((result.output + lines.joined()).contains(secret))
+            let list = ArchiveEngine.run(z, ["l", "-slt", archive.path])
+            XCTAssertEqual(list.ok, !hidden)
+            XCTAssertEqual(list.output.contains(file.lastPathComponent), !hidden)
+            if format == .zip { XCTAssertTrue(list.output.contains("AES-256")) }
+            XCTAssertFalse(ArchiveEngine.run(z, ["t", archive.path], input: "wrong").ok)
+            let extracted = ArchivePassword.$prompt.withValue({ _, retry in retry ? nil : secret }) {
+                ArchiveEngine.extractForUser(archive, root: out, folder: name, onLine: nil)
+            }
+            XCTAssertTrue(extracted.ok, extracted.output)
+            XCTAssertEqual(try Data(contentsOf: out.appendingPathComponent(name).appendingPathComponent(file.lastPathComponent)), payload)
+        }
+    }
+
+    func testEncryptionValidation() throws {
+        let valid = ArchiveEncryption(password: " abc ", hideNames: false)
+        XCTAssertNil(valid.problem(for: .zip, confirmation: " abc "))
+        XCTAssertNotNil(valid.problem(for: .zip, confirmation: "abc"))
+        XCTAssertNotNil(valid.problem(for: .tar))
+        XCTAssertNotNil(ArchiveEncryption(password: password, hideNames: true).problem(for: .zip))
+        XCTAssertNotNil(ArchiveEncryption(password: "中文", hideNames: false).problem(for: .zip))
+        XCTAssertNotNil(ArchiveEncryption(password: String(repeating: "a", count: 100), hideNames: false).problem(for: .zip))
+        for value in ["", "   ", "a\r\nb", "a\0b", String(repeating: "a", count: 257)] {
+            let invalid = ArchiveEncryption(password: value, hideNames: false)
+            let archive = root.appendingPathComponent("invalid.7z")
+            let result = ArchiveEngine.add(sources: [out], to: archive, format: .sevenZ,
+                                           encryption: invalid, onLine: nil)
+            XCTAssertFalse(result.ok)
+            XCTAssertFalse(fm.fileExists(atPath: archive.path))
+        }
+    }
+}

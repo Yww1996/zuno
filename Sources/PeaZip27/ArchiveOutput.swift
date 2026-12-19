@@ -86,12 +86,14 @@ extension ArchiveEngine {
 
     static func add(sources: [URL], to archive: URL, format: Format,
                     level: Int? = nil, exclusions: [String] = [],
+                    encryption: ArchiveEncryption? = nil,
                     onLine: ((String) -> Void)?,
                     onProgress: ((Int, String?) -> Void)? = nil) -> Result {
         staged { scratch in
             let output = scratch.appendingPathComponent("output." + format.ext)
             var result = pack(sources: sources, to: output, format: format, level: level,
-                              exclusions: exclusions, onLine: onLine, onProgress: onProgress)
+                              exclusions: exclusions, encryption: encryption,
+                              onLine: onLine, onProgress: onProgress)
             guard result.ok else { return result }
             guard ArchiveJob.current?.beginCommit() != false else { throw CancellationError() }
             result.savedURL = try publish(output, as: archive)

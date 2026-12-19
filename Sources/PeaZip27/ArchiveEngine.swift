@@ -160,7 +160,7 @@ enum ArchiveEngine {
             return Result(output: "无法启动 \(tool.path)：\(error.localizedDescription)", status: -1)
         }
         if let stdin, let input {
-            // One bounded line. Close immediately so a second prompt cannot hang.
+            // Bounded input, including confirmation when creating an archive. Close immediately so a second prompt cannot hang.
             try? stdin.fileHandleForWriting.write(contentsOf: Data((input + "\n").utf8))
             try? stdin.fileHandleForWriting.close()
         }
@@ -287,6 +287,7 @@ enum ArchiveEngine {
             case .zstd: return "Zstandard"
             }
         }
+        var supportsEncryption: Bool { self == .zip || self == .sevenZ }
         var ext: String { self == .sevenZ ? "7z" : rawValue }
     }
 
@@ -314,10 +315,22 @@ enum ArchiveEngine {
     /// opening the archive on another platform.
     static func pack(sources: [URL], to archive: URL, format: Format,
                     level: Int? = nil, exclusions: [String] = [],
+                    encryption: ArchiveEncryption? = nil,
                     onLine: ((String) -> Void)?,
                     onProgress: ((Int, String?) -> Void)? = nil) -> Result {
         guard let z = sevenZip else { return Result(output: "找不到 7z 引擎", status: -1) }
         var args = ["a", "-t\(format.rawValue)", "-bsp1"]
+        var input: String?
+        if let encryption {
+            if let problem = encryption.problem(for: format) {
+                return Result(output: problem, status: 2)
+            }
+            args.append("-p")
+            if format == .zip { args.append("-mem=AES256") }
+            if encryption.hideNames { args.append("-mhe=on") }
+            // Bare -p reads the password and confirmation from the private pipe.
+            input = encryption.password + "\n" + encryption.password
+        }
         // -spd also disables wildcard matching in exclusion patterns.
         if exclusions.isEmpty { args.append("-spd") }
         if let level { args.append("-mx\(max(0, min(9, level)))") }
@@ -325,7 +338,7 @@ enum ArchiveEngine {
         args.append(archive.path)
         args.append(contentsOf: sources.map(\.path))
         appLog.notice("7z add t=\(format.rawValue, privacy: .public) mx=\(level.map(String.init) ?? "def", privacy: .public) 排除=\(exclusions.count, privacy: .public) 条 → \(archive.lastPathComponent, privacy: .public)")
-        return run(z, args, onLine: onLine, onProgress: onProgress)
+        return run(z, args, input: input, onLine: onLine, onProgress: onProgress)
     }
 
     /// `7z x <archive> -o<dir> -y`

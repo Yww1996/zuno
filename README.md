@@ -10,7 +10,7 @@ macOS 原生归档工具 · 原 peazip-macos 项目的延续
 
 ![macOS 15+](https://img.shields.io/badge/macOS-15%2B-1B2534?style=flat-square)
 ![Swift 6](https://img.shields.io/badge/Swift-6.4-2C7BEA?style=flat-square)
-![version 0.60](https://img.shields.io/badge/version-0.60-0B4FC0?style=flat-square)
+![version 0.61](https://img.shields.io/badge/version-0.61-0B4FC0?style=flat-square)
 ![license MIT](https://img.shields.io/badge/license-MIT-4C8C4A?style=flat-square)
 
 </div>
@@ -50,6 +50,7 @@ macOS 原生归档工具 · 原 peazip-macos 项目的延续
 | **访达右键服务** | 压缩为 ZIP、压缩为 7z、解压到新文件夹、解压到桌面、测试压缩包完整性，共 5 项。两个解压入口均后台执行，不弹主界面和进度窗，失败时才提示；同名文件夹自动另建，避免覆盖 |
 | **受保护位置自动处理** | 微信 / QQ 等应用文件夹系统禁止写入 —— 自动改到 `~/Downloads` 并说明原因，而不是抛一个 `status=2` |
 | **排除规则** | macOS 垃圾文件、隐藏文件（默认开）、Windows 冗余文件、自定义通配符 |
+| **加密压缩** | 创建 ZIP 或 7z 时开启 AES-256 加密并确认密码。ZIP 密码限 99 个可打印 ASCII 字符，文件名可见。7z 支持中文密码（最多 256 个 UTF-8 字节），可勾选隐藏包内文件名 |
 | **密码解压** | 加密包按需弹出密码框。浏览期间仅在内存中复用当前包的密码，退出该包即清除。批量解压时取消密码输入仅跳过当前包 |
 | **批量及智能解压** | 多选压缩包时分别创建文件夹。整包解压到新文件夹时，若唯一的顶层目录与目标同名则只保留一层。右键“解压到…”可指定目录 |
 | **文件浏览** | 工具栏的解压菜单可选择目标位置，更多操作菜单提供反转排序、刷新和文件管理功能。搜索结果突出显示匹配文字，长文件名保留后缀 |
@@ -162,7 +163,7 @@ $APP --engine-check          # 检查引擎更新（不下载）
 
 <div align="center">
 
-**当前版本 `0.60`**
+**当前版本 `0.61`**
 
 </div>
 

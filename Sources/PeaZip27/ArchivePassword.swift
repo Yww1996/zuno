@@ -85,3 +85,32 @@ extension ArchiveEngine.Result {
     static var passwordCancelled: Self { .init(output: "已取消输入密码", status: -55) }
     var cancelledPassword: Bool { status == -55 }
 }
+
+/// Creation credentials live only for the current operation.
+struct ArchiveEncryption {
+    let password: String
+    let hideNames: Bool
+
+    func problem(for format: ArchiveEngine.Format, confirmation: String? = nil) -> String? {
+        guard format.supportsEncryption else { return "加密压缩仅支持 ZIP 和 7z。" }
+        guard !hideNames || format == .sevenZ else { return "隐藏文件名需要选择 7z。" }
+        guard !password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return "请输入密码，不能只用空格。"
+        }
+        guard !password.utf8.contains(where: { $0 < 32 || $0 == 127 }) else {
+            return "密码不能包含换行或控制字符。"
+        }
+        if format == .zip {
+            guard password.utf8.allSatisfy({ $0 < 127 }) else {
+                return "ZIP 仅支持半角英文、数字、空格和符号。中文密码请选择 7z。"
+            }
+            guard password.utf8.count <= 99 else { return "ZIP 密码最多 99 个字符。" }
+        } else if password.utf8.count > 256 {
+            return "7z 密码最多 256 个 UTF-8 字节。"
+        }
+        if let confirmation, !password.utf8.elementsEqual(confirmation.utf8) {
+            return confirmation.isEmpty ? "请再次输入密码。" : "两次输入的密码不一致。"
+        }
+        return nil
+    }
+}
