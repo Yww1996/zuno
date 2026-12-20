@@ -1,52 +1,78 @@
-"""Run after swift test and package.sh; tests an isolated debug app, not /Applications."""
+"""Run after swift test and packaging in a logged-in macOS desktop.
+
+If the shell cannot access LaunchServices, run --prepare, open each printed
+debug bundle once in the desktop session, then run --verify.
+"""
 from pathlib import Path
+import argparse
 import json
-import os
 import plistlib
 import shutil
 import subprocess
 
 repo = Path(__file__).resolve().parent.parent
 work = repo / "build/service-launch-test"
-if work.exists():
-    shutil.rmtree(work)
-work.mkdir(parents=True)
-app = work / "ZunoLaunchProbe.app"
-shutil.copytree(repo / "build/Zuno.app", app, symlinks=True)
-executable = app / "Contents/MacOS/Zuno"
-shutil.copy2(repo / ".build/debug/PeaZip27", executable)
-info_path = app / "Contents/Info.plist"
-info = plistlib.loads(info_path.read_bytes())
-info.pop("NSServices", None)
-info.pop("CFBundleDocumentTypes", None)
-info["CFBundleName"] = "ZunoLaunchProbe"
-info["SUEnableAutomaticChecks"] = False
-
+scenarios = ["ui", "service", "warm"]
 source = work / "内容.txt"
-source.write_text("后台解压的内容校验", encoding="utf-8")
 archive = work / "收球照片.zip"
-subprocess.run([str(repo / "assets/engine/7z/7z"), "a", str(archive), str(source)],
-               check=True, stdout=subprocess.DEVNULL)
-for scenario in ["ui", "service", "warm"]:
-    info["CFBundleIdentifier"] = f"com.yww.pea27.launch-probe.{scenario}"
-    info_path.write_bytes(plistlib.dumps(info))
-    subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(app)],
-                   check=True, capture_output=True)
-    report = work / f"{scenario}.json"
+
+
+def prepare(scenario):
+    app = work / f"ZunoProbe-{scenario}.app"
+    shutil.copytree(repo / "build/Zuno.app", app, symlinks=True)
+    shutil.copy2(repo / ".build/debug/PeaZip27", app / "Contents/MacOS/Zuno")
     desktop = work / f"{scenario}-Desktop"
     desktop.mkdir()
-    environment = dict(os.environ, PEAZIP_TEST_LAUNCH_KIND="service" if scenario == "service" else "ui",
-                       PEAZIP_TEST_REPORT=str(report), PEAZIP_TEST_DESKTOP=str(desktop))
+    config = dict(PEAZIP_TEST_LAUNCH_KIND="service" if scenario == "service" else "ui",
+                  PEAZIP_TEST_REPORT=str(work / f"{scenario}.json"),
+                  PEAZIP_TEST_DESKTOP=str(desktop))
     if scenario != "ui":
-        environment["PEAZIP_TEST_ARCHIVE"] = str(archive)
-    result = subprocess.run([str(executable)], env=environment, capture_output=True, timeout=12)
-    assert result.returncode == 0, f"GUI process exit={result.returncode}; " + result.stderr.decode(errors="replace")[-2000:]
-    assert report.exists(), result.stderr.decode(errors="replace")[-2000:]
+        config["PEAZIP_TEST_ARCHIVE"] = str(archive)
+    path = app / "Contents/Info.plist"
+    info = plistlib.loads(path.read_bytes())
+    for key in ("NSServices", "CFBundleDocumentTypes", "UTImportedTypeDeclarations", "UTExportedTypeDeclarations"):
+        info.pop(key, None)
+    info.update(CFBundleName=app.stem, CFBundleIdentifier=f"com.yww.pea27.launch-probe.{scenario}",
+                SUEnableAutomaticChecks=False, ZunoLaunchProbe=config)
+    path.write_bytes(plistlib.dumps(info))
+    subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(app)], check=True)
+    return app
+
+
+def verify(scenario):
+    report = work / f"{scenario}.json"
+    if not report.exists():
+        raise RuntimeError(f"No completion report for {scenario}. Launch the isolated bundle in a GUI session.")
     data = json.loads(report.read_text())
     expected = 0 if scenario == "service" else 1
+    assert data["pendingExtractions"] == 0, f"Extraction timed out: {data}"
     assert data["maxVisibleWindows"] == expected, data
     assert data["backgroundOnly"] == (scenario == "service"), data
+    assert (data["firstWindowMS"] >= 0) == bool(expected), data
     if scenario != "ui":
-        output = desktop / "收球照片/内容.txt"
+        output = work / f"{scenario}-Desktop/收球照片/内容.txt"
         assert output.read_bytes() == source.read_bytes()
-    print(f"PASS {scenario}: maximum visible windows={expected}", flush=True)
+    print(f"PASS {scenario}: {data}", flush=True)
+
+
+parser = argparse.ArgumentParser(description=__doc__)
+mode = parser.add_mutually_exclusive_group()
+mode.add_argument("--prepare", action="store_true")
+mode.add_argument("--verify", action="store_true")
+args = parser.parse_args()
+if not args.verify:
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True)
+    source.write_text("后台解压的内容校验", encoding="utf-8")
+    subprocess.run([str(repo / "assets/engine/7z/7z"), "a", str(archive), str(source)],
+                   check=True, stdout=subprocess.DEVNULL)
+    for scenario in scenarios:
+        app = prepare(scenario)
+        print(app, flush=True)
+        if not args.prepare:
+            subprocess.run(["/usr/bin/open", "-n", "-W", "-g", str(app)], check=True, timeout=30)
+            verify(scenario)
+else:
+    for scenario in scenarios:
+        verify(scenario)

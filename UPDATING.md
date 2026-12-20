@@ -78,6 +78,10 @@ feed 固定为 `https://github.com/Yww1996/zuno/releases/latest/download/appcast
 `python3 tools/service_launch_test.py`，验证普通启动、服务冷启动及已有窗口时的解压。
 测试使用独立 bundle id、测试目录和 Debug 构建，不操作 /Applications 或真实桌面；
 所有测试环境开关均通过 `#if DEBUG` 排除在发布版外。
+若受限终端无法调用 LaunchServices，先运行 `python3 tools/service_launch_test.py --prepare`，
+在已登录的桌面会话中依次打开输出的三个测试应用，分别等待自动退出，再运行
+`python3 tools/service_launch_test.py --verify`。每次重新准备都会清空上一轮测试结果。
+`firstWindowMS` 从启动完成回调计时，到首次检测到窗口可见为止，后台模式应为 -1。
 无可用图形会话时，GUI 测试应报告受限，不能算作通过。
 
 测试包含任务忙碌时延迟安装、任务结束后只恢复一次，以及后续任务再次延迟。

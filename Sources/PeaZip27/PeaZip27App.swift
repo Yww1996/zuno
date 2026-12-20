@@ -66,6 +66,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         var normalLaunch = notification.userInfo?[NSApplication.launchIsDefaultUserInfoKey] as? Bool ?? true
         #if DEBUG
+        _ = ServiceLaunchProbe.launchTime
         if let kind = ServiceLaunchProbe.kind { normalLaunch = kind != "service" }
         #endif
         if normalLaunch || !Self.backgroundOnly {
@@ -135,55 +136,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Nothing guarantees the launch window is actually presented. macOS remembers "this
-    /// app quit with no windows open" and that record SUPPRESSES the window at next launch
-    /// — `.defaultLaunchBehavior(.presented)` does not override it, and the record does not
-    /// live in the savedState directory we can delete. The app then runs with a live
-    /// process, a working engine and no window at all.
-    ///
-    /// So: verify, and if nothing showed up, drive our own 打开主窗口 menu item — the exact
-    /// same path ⌘N uses.
+    // Let SwiftUI finish registering the scene, then open on the next main turn.
+    // Coalesce launch, Finder open and Dock reopen while the scene is materializing.
     private static func ensureWindowAppears() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-            Self.windowRequestPending = false
-            guard !Self.backgroundOnly else { return }
-            let all = NSApp.windows
-            let inventory = all.map {
-                let t = $0.title.isEmpty ? "(无题)" : $0.title
-                return "\(t) 可见=\($0.isVisible) \(Int($0.frame.width))x\(Int($0.frame.height))"
-            }.joined(separator: " | ")
-            appLog.notice("窗口盘点 \(all.count, privacy: .public) 个: \(inventory, privacy: .public)")
-
-            // A window OBJECT can exist without ever having been ordered on screen — that
-            // is the state this app kept landing in. Ordering it front is enough, and far
-            // cheaper than creating another one.
-            if let w = all.first(where: { $0.contentViewController != nil && $0.frame.height > 200 }) {
-                // A restored frame can point at a Space or display that no longer exists,
-                // which leaves the window alive but nowhere: isVisible is true, the window
-                // server has never heard of it. Put it on a screen that exists, allow it to
-                // follow us into the active Space, and order it front regardless of
-                // activation.
-                if let screen = NSScreen.main ?? NSScreen.screens.first {
-                    let v = screen.visibleFrame
-                    var f = w.frame
-                    f.size.width = min(max(f.width, 1100), v.width)
-                    f.size.height = min(max(f.height, 600), v.height)
-                    f.origin.x = v.midX - f.width / 2
-                    f.origin.y = v.midY - f.height / 2
-                    w.setFrame(f, display: true)
-                }
-                w.collectionBehavior.insert(.moveToActiveSpace)
-                w.orderFrontRegardless()
-                w.makeKeyAndOrderFront(nil)
-                NSApp.activate(ignoringOtherApps: true)
-                let onScreen = w.screen != nil ? "是" : "否"
-                appLog.notice("已复位并提到前台 · 在屏=\(onScreen, privacy: .public) · occlusion=\(w.occlusionState.contains(.visible), privacy: .public)")
+        DispatchQueue.main.async {
+            guard !backgroundOnly, !terminateAfterServices else {
+                windowRequestPending = false
                 return
             }
-            appLog.notice("没有可用窗口 —— 触发「打开主窗口」")
-            if let open = Self.mainWindowOpener { open() }
+            if let window = browserWindow {
+                present(window)
+                windowRequestPending = false
+                return
+            }
+            if let open = mainWindowOpener { open() }
             else { _ = openMainWindowViaMenu() }
+
+            // Recovery only. Never move or reactivate an already visible window,
+            // undo a minimize, or reopen after the user closed during a task.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                defer { windowRequestPending = false }
+                guard !backgroundOnly, !terminateAfterServices, !NSApp.isHidden else { return }
+                if let window = browserWindow {
+                    if !window.isMiniaturized && (!window.isVisible || window.screen == nil) {
+                        present(window)
+                    }
+                } else {
+                    _ = openMainWindowViaMenu()
+                }
+            }
         }
+    }
+
+    private static var browserWindow: NSWindow? {
+        NSApp.windows.first { window in
+            window.identifier?.rawValue.hasPrefix("main-AppWindow") == true
+        } ?? NSApp.windows.first { window in
+            !(window is NSPanel) && window.sheetParent == nil &&
+                window.contentViewController != nil && window.frame.height >= 520 &&
+                window.styleMask.contains(.resizable)
+        }
+    }
+
+    private static func present(_ window: NSWindow) {
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        if window.screen == nil, let screen = NSScreen.main ?? NSScreen.screens.first {
+            let bounds = screen.visibleFrame
+            var frame = window.frame
+            frame.size.width = min(frame.width, bounds.width)
+            frame.size.height = min(frame.height, bounds.height)
+            frame.origin.x = bounds.midX - frame.width / 2
+            frame.origin.y = bounds.midY - frame.height / 2
+            window.setFrame(frame, display: true)
+        }
+        window.makeKeyAndOrderFront(nil)
     }
 
     private static func openMainWindowViaMenu() -> Bool {

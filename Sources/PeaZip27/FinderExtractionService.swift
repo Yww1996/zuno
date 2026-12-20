@@ -14,7 +14,7 @@ final class FinderExtractionService: ObservableObject {
         pendingCount += 1
         let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first!
         #if DEBUG
-        let desktopRoot = ProcessInfo.processInfo.environment["PEAZIP_TEST_DESKTOP"]
+        let desktopRoot = ServiceLaunchProbe.configuration["PEAZIP_TEST_DESKTOP"]
             .map { URL(fileURLWithPath: $0, isDirectory: true) } ?? desktop
         #else
         let desktopRoot = desktop

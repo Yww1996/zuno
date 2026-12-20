@@ -10,7 +10,7 @@ macOS 原生归档工具 · 原 peazip-macos 项目的延续
 
 ![macOS 15+](https://img.shields.io/badge/macOS-15%2B-1B2534?style=flat-square)
 ![Swift 6](https://img.shields.io/badge/Swift-6.4-2C7BEA?style=flat-square)
-![version 0.61](https://img.shields.io/badge/version-0.61-0B4FC0?style=flat-square)
+![version 0.62](https://img.shields.io/badge/version-0.62-0B4FC0?style=flat-square)
 ![license MIT](https://img.shields.io/badge/license-MIT-4C8C4A?style=flat-square)
 
 </div>
@@ -163,7 +163,7 @@ $APP --engine-check          # 检查引擎更新（不下载）
 
 <div align="center">
 
-**当前版本 `0.61`**
+**当前版本 `0.62`**
 
 </div>
 

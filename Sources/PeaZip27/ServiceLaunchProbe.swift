@@ -3,7 +3,11 @@ import AppKit
 
 /// Debug-build integration probe. Never included in a distributable release.
 enum ServiceLaunchProbe {
-    static var kind: String? { ProcessInfo.processInfo.environment["PEAZIP_TEST_LAUNCH_KIND"] }
+    static let configuration = Bundle.main.object(forInfoDictionaryKey: "ZunoLaunchProbe") as? [String: String]
+        ?? ProcessInfo.processInfo.environment
+    static var kind: String? { configuration["PEAZIP_TEST_LAUNCH_KIND"] }
+    static let launchTime = ProcessInfo.processInfo.systemUptime
+    private static var firstWindowMS: Int?
     static var maximumVisibleWindows = 0
     private static var observer: NSObjectProtocol?
 
@@ -13,7 +17,7 @@ enum ServiceLaunchProbe {
             forName: NSWindow.didUpdateNotification, object: nil, queue: .main
         ) { _ in sample() }
         sample()
-        if let input = ProcessInfo.processInfo.environment["PEAZIP_TEST_ARCHIVE"] {
+        if let input = configuration["PEAZIP_TEST_ARCHIVE"] {
             DispatchQueue.main.asyncAfter(deadline: .now() + (kind == "service" ? 0.15 : 1.5)) {
                 let board = NSPasteboard.withUniqueName()
                 board.writeObjects([URL(fileURLWithPath: input) as NSURL])
@@ -22,21 +26,38 @@ enum ServiceLaunchProbe {
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-            finished()
-            NSApp.terminate(nil)
+            finishWhenIdle()
         }
+    }
+
+    // A slow first engine launch must not be mistaken for a completed service.
+    @MainActor
+    private static func finishWhenIdle() {
+        if FinderExtractionService.shared.pendingCount > 0,
+           ProcessInfo.processInfo.systemUptime - launchTime < 20 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { finishWhenIdle() }
+            return
+        }
+        finished()
+        NSApp.terminate(nil)
     }
 
     static func sample() {
         let count = NSApp.windows.filter { $0.isVisible && $0.frame.height > 100 }.count
+        if count > 0, firstWindowMS == nil {
+            firstWindowMS = Int((ProcessInfo.processInfo.systemUptime - launchTime) * 1000)
+        }
         maximumVisibleWindows = max(maximumVisibleWindows, count)
     }
 
+    @MainActor
     static func finished() {
-        guard kind != nil,
-              let path = ProcessInfo.processInfo.environment["PEAZIP_TEST_REPORT"] else { return }
+        guard let kind,
+              let path = configuration["PEAZIP_TEST_REPORT"] else { return }
         sample()
-        let result: [String: Any] = ["kind": kind!, "maxVisibleWindows": maximumVisibleWindows,
+        let result: [String: Any] = ["firstWindowMS": firstWindowMS ?? -1, "kind": kind,
+                                    "pendingExtractions": FinderExtractionService.shared.pendingCount,
+                                    "maxVisibleWindows": maximumVisibleWindows,
                                     "backgroundOnly": AppDelegate.backgroundOnly]
         if let data = try? JSONSerialization.data(withJSONObject: result, options: .sortedKeys) {
             try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
