@@ -102,8 +102,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleDisplayName</key><string>Zuno</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.62</string>
-    <key>CFBundleVersion</key><string>62</string>
+    <key>CFBundleShortVersionString</key><string>0.63</string>
+    <key>CFBundleVersion</key><string>63</string>
     <key>LSMinimumSystemVersion</key><string>15.0</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
     <!-- Without CFBundleDevelopmentRegion, AppKit falls back to region "en" and renders
@@ -133,6 +133,15 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
             <key>NSMenuItem</key>
             <dict><key>default</key><string>用 Zuno 压缩为 7z</string></dict>
             <key>NSMessage</key><string>peaCompress7Z</string>
+            <key>NSPortName</key><string>Zuno</string>
+            <key>NSRequiredContext</key>
+            <dict><key>NSTextContent</key><string>FilePath</string></dict>
+            <key>NSSendTypes</key><array><string>NSFilenamesPboardType</string></array>
+        </dict>
+        <dict>
+            <key>NSMenuItem</key>
+            <dict><key>default</key><string>用 Zuno 解压到当前文件夹</string></dict>
+            <key>NSMessage</key><string>peaExtractHere</string>
             <key>NSPortName</key><string>Zuno</string>
             <key>NSRequiredContext</key>
             <dict><key>NSTextContent</key><string>FilePath</string></dict>

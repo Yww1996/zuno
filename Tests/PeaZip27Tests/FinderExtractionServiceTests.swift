@@ -32,6 +32,26 @@ final class FinderExtractionServiceTests: XCTestCase {
                        Data("后台解压测试".utf8))
     }
 
+    func testCurrentFolderPreservesOriginalAndExtractsBesideEachArchive() throws {
+        let first = try makeArchive("样品.zip")
+        let second = try makeArchive("报告.zip")
+        let other = root.appendingPathComponent("其他", isDirectory: true)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
+        let moved = other.appendingPathComponent(second.lastPathComponent)
+        try FileManager.default.moveItem(at: second, to: moved)
+        let original = root.appendingPathComponent("内容.txt")
+        try Data("原文件".utf8).write(to: original)
+        let results = try FinderExtractionService.perform([first, moved], destination: .currentFolder,
+                                                          desktop: desktop, downloads: desktop)
+        XCTAssertEqual(results.map { $0.path }, [root.path, other.path])
+        XCTAssertEqual(try Data(contentsOf: original), Data("原文件".utf8))
+        for file in [root.appendingPathComponent("内容 (2).txt"), other.appendingPathComponent("内容.txt")] {
+            XCTAssertEqual(try Data(contentsOf: file), Data("后台解压测试".utf8))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("样品").path))
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: desktop.path).isEmpty)
+    }
+
     func testBesideArchiveDoesNotUseDesktop() throws {
         let archive = try makeArchive("样品.zip")
         let outputs = try FinderExtractionService.perform([archive], destination: .besideArchive,

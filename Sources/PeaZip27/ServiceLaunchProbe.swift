@@ -22,7 +22,11 @@ enum ServiceLaunchProbe {
                 let board = NSPasteboard.withUniqueName()
                 board.writeObjects([URL(fileURLWithPath: input) as NSURL])
                 var error: NSString = ""
-                provider.peaExtractDesktop(board, userData: "", error: &error)
+                if configuration["PEAZIP_TEST_EXTRACT_HERE"] == "1" {
+                    provider.peaExtractHere(board, userData: "", error: &error)
+                } else {
+                    provider.peaExtractDesktop(board, userData: "", error: &error)
+                }
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) {

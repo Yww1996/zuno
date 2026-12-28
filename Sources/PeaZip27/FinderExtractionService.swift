@@ -5,7 +5,7 @@ import Foundation
 /// an open main window nor the progress/error sheets are needed for success.
 @MainActor
 final class FinderExtractionService: ObservableObject {
-    enum Destination: Equatable { case besideArchive, desktop }
+    enum Destination: Equatable { case besideArchive, currentFolder, desktop }
     static let shared = FinderExtractionService()
     @Published private(set) var pendingCount = 0
     private let queue = ArchiveJob.queue
@@ -70,9 +70,14 @@ final class FinderExtractionService: ObservableObject {
         var failures: [String] = []
         for archive in archives {
             let parent = archive.deletingLastPathComponent()
-            let root = destination == .desktop ? desktop
-                : (manager.isWritableFile(atPath: parent.path) ? parent : downloads)
-            let result = ArchiveEngine.extractForUser(archive, root: root, folder: folderName(for: archive))
+            let root: URL
+            switch destination {
+            case .currentFolder: root = parent
+            case .besideArchive: root = manager.isWritableFile(atPath: parent.path) ? parent : downloads
+            case .desktop: root = desktop
+            }
+            let folder = destination == .currentFolder ? nil : folderName(for: archive)
+            let result = ArchiveEngine.extractForUser(archive, root: root, folder: folder)
             if result.cancelledPassword { continue }
             if result.ok, let folder = result.savedURL {
                 results.append(folder)

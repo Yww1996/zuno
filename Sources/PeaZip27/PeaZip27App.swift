@@ -250,6 +250,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dispatch(pboard, name: "compress7Z") { $0.compressFromService($1, format: .sevenZ) }
     }
 
+    @objc func peaExtractHere(_ pboard: NSPasteboard, userData: String,
+                          error: AutoreleasingUnsafeMutablePointer<NSString>) {
+        MainActor.assumeIsolated {
+            FinderExtractionService.shared.extract(serviceURLs(pboard), destination: .currentFolder)
+        }
+    }
+
     @objc func peaExtract(_ pboard: NSPasteboard, userData: String,
                           error: AutoreleasingUnsafeMutablePointer<NSString>) {
         MainActor.assumeIsolated {
